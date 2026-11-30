@@ -40,6 +40,7 @@ from fleetforge.sim_worker import run_once
 from fleetforge.simulation import (
     APP_SLOT_OFFSET,
     EspressifQemuSimRunner,
+    SimResult,
     SimStatus,
     create_sim_runner,
     default_efuse_bytes,
@@ -825,3 +826,114 @@ async def test_upload_queue_simulation_url_scheme_guard_and_expired_sim_lease_re
     assert row.sim_status == "passed"
     assert row.sim_lease_owner is None
     assert row.sim_lease_expires_at is None
+
+
+async def test_inline_upload_simulation_runs_outside_db_transaction_and_advisory_lock(
+    admin_app: FastAPI,
+    engine: AsyncEngine,
+    clean_tables: None,
+) -> None:
+    """FF-002: `?simulate=true` commits artifact/label and releases advisory lock before `simulate()`."""
+    _ = clean_tables
+    store = MemoryObjectStore()
+    settings = settings_for_tests(
+        artifact_signing_key=_PRIV_A,
+        artifact_signing_public_keys=f"{_PUB_A};{_PUB_B}",
+    )
+    sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
+
+    class _LockInspectingSimRunner:
+        def __init__(self, *, should_raise: bool) -> None:
+            self.should_raise = should_raise
+            self.saw_advisory_lock_held: bool | None = None
+            self.saw_committed_artifact: bool = False
+
+        async def simulate(
+            self,
+            *,
+            sha256: str,
+            target: str,
+            image: bytes,
+            partition_layout: str | None = None,
+            artifact_type: str = "app",
+        ) -> SimResult:
+            _ = (target, image, partition_layout, artifact_type)
+            async with sessionmaker() as probe_session:
+                # Non-blocking probe: succeeds iff the upload transaction already released its xact lock.
+                got_lock = bool(
+                    await probe_session.scalar(
+                        text("SELECT pg_try_advisory_xact_lock(hashtext(:sha))"),
+                        {"sha": sha256},
+                    )
+                )
+                art_cnt = await probe_session.scalar(
+                    text("SELECT count(*) FROM artifacts WHERE sha256 = :sha"),
+                    {"sha": sha256},
+                )
+                await probe_session.rollback()
+            self.saw_advisory_lock_held = not got_lock
+            self.saw_committed_artifact = bool(art_cnt)
+            if self.should_raise:
+                raise RuntimeError("boom during inline simulation")
+            return SimResult(
+                status=SimStatus.PASSED,
+                detail="probe passed",
+                ran_at=now_utc(),
+                runner="probe-sim",
+            )
+
+    token = await login_admin(admin_app)
+    headers = {"Authorization": f"Bearer {token}"}
+    admin_app.dependency_overrides[get_settings] = lambda: settings
+    admin_app.dependency_overrides[get_object_store] = lambda: store
+
+    good_runner = _LockInspectingSimRunner(should_raise=False)
+    admin_app.dependency_overrides[get_sim_runner] = lambda: good_runner
+    good_sha = hashlib.sha256(VALID_APP_BIN).hexdigest()
+    async with client_for(admin_app, base_url="https://testserver") as client:
+        r_ok = await client.post(
+            "/v1/artifact",
+            params={
+                "target": "esp32s3",
+                "version": "1.0.0-probe",
+                "partition_layout": "ab-4m-v1",
+                "sig": sign_digest(good_sha, _PRIV_A),
+                "simulate": "true",
+            },
+            headers=headers,
+            content=VALID_APP_BIN,
+        )
+    assert r_ok.status_code == 201, r_ok.text
+    assert r_ok.json()["sim_status"] == "passed"
+    assert good_runner.saw_advisory_lock_held is False
+    assert good_runner.saw_committed_artifact is True
+
+    fail_runner = _LockInspectingSimRunner(should_raise=True)
+    admin_app.dependency_overrides[get_sim_runner] = lambda: fail_runner
+    fail_bin = VALID_APP_BIN + b"-sim-boom"
+    fail_sha = hashlib.sha256(fail_bin).hexdigest()
+    with pytest.raises(RuntimeError, match="boom during inline simulation"):
+        async with client_for(admin_app, base_url="https://testserver") as client:
+            await client.post(
+                "/v1/artifact",
+                params={
+                    "target": "esp32s3",
+                    "version": "1.0.1-boom",
+                    "partition_layout": "ab-4m-v1",
+                    "sig": sign_digest(fail_sha, _PRIV_A),
+                    "simulate": "true",
+                },
+                headers=headers,
+                content=fail_bin,
+            )
+    assert fail_runner.saw_advisory_lock_held is False
+    assert fail_runner.saw_committed_artifact is True
+    async with sessionmaker() as verify_session:
+        art_row = (
+            await verify_session.execute(
+                text("SELECT sim_status FROM artifacts WHERE sha256 = :sha"),
+                {"sha": fail_sha},
+            )
+        ).first()
+    assert art_row is not None
+    assert art_row.sim_status is None

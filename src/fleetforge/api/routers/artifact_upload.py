@@ -541,7 +541,6 @@ async def _upsert_blob_and_label(
         raise conflict
 
     created = await _write_version_label(session, project_id, query, payload)
-    stored_blob = await _maybe_run_inline_simulation(session, query, payload, services, stored_blob)
     await session.commit()
     return stored_blob, created
 
@@ -580,12 +579,12 @@ async def _write_version_label(
 
 
 async def _maybe_run_inline_simulation(
-    session: AsyncSession,
     query: _UploadQuery,
     payload: _PreparedPayload,
     services: _UploadServices,
     stored_blob: Any,
 ) -> Any:
+    """Run `?simulate=true` outside any open DB transaction or advisory lock (`FF-002`)."""
     if not query.options.simulate or services.sim_runner is None:
         return stored_blob
     sim_res = await services.sim_runner.simulate(
@@ -595,17 +594,22 @@ async def _maybe_run_inline_simulation(
         partition_layout=payload.stored_layout,
         artifact_type=query.target_q.artifact_type,
     )
-    await session.execute(
-        _ARTIFACT_SIM_UPDATE_SQL,
-        {
-            "sha256": payload.digest,
-            "sim_status": sim_res.status.value,
-            "sim_detail": sim_res.detail,
-            "sim_runner": sim_res.runner,
-            "sim_ran_at": sim_res.ran_at,
-        },
-    )
-    return (await session.execute(_ARTIFACT_SELECT_SQL, {"sha256": payload.digest})).one()
+    async with services.sessionmaker() as session:
+        await session.execute(
+            _ARTIFACT_SIM_UPDATE_SQL,
+            {
+                "sha256": payload.digest,
+                "sim_status": sim_res.status.value,
+                "sim_detail": sim_res.detail,
+                "sim_runner": sim_res.runner,
+                "sim_ran_at": sim_res.ran_at,
+            },
+        )
+        updated_blob = (
+            await session.execute(_ARTIFACT_SELECT_SQL, {"sha256": payload.digest})
+        ).one()
+        await session.commit()
+    return updated_blob
 
 
 async def _trigger_post_upload_deploys(
@@ -745,6 +749,8 @@ async def upload_artifact(
         stored_blob, created = await _upsert_blob_and_label(
             session, target_project.id, query, payload, services
         )
+    stored_blob = await _maybe_run_inline_simulation(query, payload, services, stored_blob)
+    async with services.sessionmaker() as session:
         auto_deployed = await _trigger_post_upload_deploys(
             session, target_project, admin, query, services
         )
