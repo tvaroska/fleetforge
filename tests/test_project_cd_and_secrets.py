@@ -224,6 +224,79 @@ async def test_update_project_allows_deploy_scope_for_cd_tracking_and_blocks_adm
     assert exc_info.value.status_code == 403
 
 
+async def test_update_project_triggers_ci_webhook_with_no_open_db_session() -> None:
+    """R2 (`FF-007`): outbound CI webhook runs only after DB sessions exit."""
+    now = dt.datetime.now(dt.UTC)
+    proj = Project(
+        id=uuid.uuid4(),
+        slug="eink-cd",
+        name="E-Ink CD",
+        repo_url="https://github.com/org/eink-cd",
+        ci_webhook_url="https://ci.example.com/hooks/fleetforge",
+        track_mode="off",
+        auto_deploy_target="off",
+        secrets_rev=0,
+        created_at=now,
+        updated_at=now,
+    )
+    session = MagicMock()
+    session.commit = AsyncMock()
+    session.scalar = AsyncMock(return_value=0)
+    session.scalars = AsyncMock(
+        return_value=MagicMock(
+            all=MagicMock(return_value=[]),
+            first=MagicMock(return_value=None),
+        )
+    )
+
+    active_sessions = 0
+    seen_active_during_webhook: list[int] = []
+
+    @asynccontextmanager
+    async def tracked_sessionmaker() -> Any:
+        nonlocal active_sessions
+        active_sessions += 1
+        try:
+            yield session
+        finally:
+            active_sessions -= 1
+
+    async def fake_webhook(*_args: Any, **_kwargs: Any) -> bool:
+        seen_active_during_webhook.append(active_sessions)
+        return True
+
+    deploy_admin = AuthContext(
+        token_id=uuid.uuid4(),
+        subject="boris",
+        scopes=("read", "write:artifacts", "deploy"),
+        expires_at=None,
+        project_id=proj.id,
+    )
+
+    with (
+        patch(
+            "fleetforge.api.routers.projects.resolve_project_for_request",
+            new=AsyncMock(return_value=proj),
+        ),
+        patch(
+            "fleetforge.api.routers.projects._trigger_ci_webhook",
+            new=AsyncMock(side_effect=fake_webhook),
+        ) as mock_webhook,
+    ):
+        await update_project(
+            slug="eink-cd",
+            body=ProjectUpdate(track_mode="branch", track_ref="main", auto_deploy_target="all"),
+            admin=deploy_admin,
+            settings=settings_for_tests(),
+            sessionmaker=tracked_sessionmaker,  # type: ignore[arg-type]
+            publisher=NullCommandPublisher(),
+        )
+
+    assert mock_webhook.await_count == 1
+    assert seen_active_during_webhook == [0]
+    assert active_sessions == 0
+
+
 async def test_webhook_url_must_be_public_https(admin_app: FastAPI, clean_tables: None) -> None:
     """A-6: `ci_webhook_url` and `otel_endpoint` reject private/internal URLs (`422`)."""
     _ = clean_tables

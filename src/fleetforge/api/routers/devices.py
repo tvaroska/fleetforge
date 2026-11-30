@@ -7,8 +7,8 @@ SSE hint -> re-read cycle refreshes fleet state in one request.
 """
 
 import datetime as dt
-import json
 import logging
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Annotated
@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from fleetforge.api.deps import (
     AdminDep,
+    AuthContext,
     BrokerDep,
     CommandPublisherDep,
     SessionMakerDep,
@@ -29,7 +30,12 @@ from fleetforge.api.deps import (
     cookie_scheme,
     resolve_project_for_request,
 )
-from fleetforge.api.router_helpers import command_summary as command_summary
+from fleetforge.api.router_helpers import (
+    command_summary as command_summary,
+)
+from fleetforge.api.router_helpers import (
+    replay_dock_bundle,
+)
 from fleetforge.api.schemas import (
     PROJECT_SLUG_PATTERN,
     ArrivalSummary,
@@ -315,6 +321,126 @@ async def list_devices(
     )
 
 
+async def _resolve_target_project_id(
+    session: AsyncSession,
+    device: Device,
+    body: DeviceUpdate,
+    admin: AuthContext,
+) -> uuid.UUID:
+    if body.project is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "project cannot be null")
+    # Check source-project OWNER before looking up destination slug so an operator
+    # cannot distinguish existing vs nonexistent destination slugs via 403 vs 404.
+    await check_project_access(
+        session,
+        admin,
+        device.project_id,
+        min_role=ProjectRole.OWNER,
+    )
+    dest_project = await session.scalar(select(Project).where(Project.slug == body.project))
+    if dest_project is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no such project: {body.project}")
+    await check_project_access(
+        session,
+        admin,
+        dest_project.id,
+        min_role=ProjectRole.OWNER,
+        not_found=HTTPException(status.HTTP_404_NOT_FOUND, f"no such project: {body.project}"),
+    )
+    return dest_project.id
+
+
+async def _validate_device_patch(
+    session: AsyncSession,
+    *,
+    device_id: str,
+    device: Device,
+    body: DeviceUpdate,
+    fields: set[str],
+    target_project_id: uuid.UUID,
+) -> None:
+    effective_name = body.name if "name" in fields else device.name
+    if effective_name is not None and ("name" in fields or target_project_id != device.project_id):
+        other = await session.scalar(
+            select(Device.device_id)
+            .where(
+                func.lower(Device.name) == effective_name.lower(),
+                Device.project_id == target_project_id,
+                Device.device_id != device_id,
+                Device.decommissioned_at.is_(None),
+            )
+            .limit(1)
+        )
+        if other is not None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"name already used by device {other}: {effective_name}",
+            )
+    if "group_id" in fields and body.group_id is not None:
+        group = await session.get(DeviceGroup, body.group_id)
+        if group is None or group.project_id != target_project_id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"no such group: {body.group_id}")
+    if "is_dev" in fields and body.is_dev is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "is_dev cannot be null")
+    if "stay_awake" in fields and body.stay_awake is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "stay_awake cannot be null")
+
+
+def _apply_device_patch(
+    device: Device,
+    body: DeviceUpdate,
+    fields: set[str],
+    target_project_id: uuid.UUID,
+) -> set[str]:
+    changed: set[str] = set()
+    if "name" in fields and device.name != body.name:
+        device.name = body.name
+        changed.add("name")
+    if "group_id" in fields and device.group_id != body.group_id:
+        device.group_id = body.group_id
+        changed.add("group_id")
+    if "is_dev" in fields and body.is_dev is not None and device.is_dev != body.is_dev:
+        device.is_dev = body.is_dev
+        changed.add("is_dev")
+    if (
+        "stay_awake" in fields
+        and body.stay_awake is not None
+        and device.stay_awake != body.stay_awake
+    ):
+        device.stay_awake = body.stay_awake
+        changed.add("stay_awake")
+    if "project" in fields and device.project_id != target_project_id:
+        device.project_id = target_project_id
+        changed.add("project")
+        if "group_id" not in fields and device.group_id is not None:
+            device.group_id = None
+            changed.add("group_id")
+    return changed
+
+
+async def _load_single_device_summary(
+    session: AsyncSession,
+    device: Device,
+    *,
+    now: dt.datetime,
+    online: bool,
+    window_s: int,
+    confirm_timeout_s: int,
+) -> DeviceSummary:
+    deploys = await latest_deploys(session, device_ids=[device.device_id])
+    commands = await latest_commands(session, device_ids=[device.device_id])
+    extras = await _health_extras(
+        session, device_ids=[device.device_id], now=now, window_s=window_s
+    )
+    return _device_summary(
+        device,
+        online=online,
+        deploy=_deploy_summary(deploys.get(device.device_id), confirm_timeout_s=confirm_timeout_s),
+        extras=extras,
+        last_command=command_summary(commands.get(device.device_id)),
+    )
+
+
 @router.patch(
     "/{device_id}",
     response_model=DeviceSummary,
@@ -335,9 +461,11 @@ async def update_device(
     """
     now = now_utc()
     fields = body.model_fields_set
+    cfg_publish_args: tuple[int, bool] | None = None
+    changed: set[str] = set()
+
     async with sessionmaker() as session:
         device = await _live_device_or_404(session, device_id)
-
         await check_project_access(
             session,
             admin,
@@ -346,85 +474,20 @@ async def update_device(
             required_scope="deploy",
             not_found=_no_such_device(device_id),
         )
-
-        target_project_id = device.project_id
-        if "project" in fields:
-            if body.project is None:
-                raise HTTPException(status.HTTP_400_BAD_REQUEST, "project cannot be null")
-            # Check source-project OWNER before looking up destination slug so an operator
-            # cannot distinguish existing vs nonexistent destination slugs via 403 vs 404.
-            await check_project_access(
-                session,
-                admin,
-                device.project_id,
-                min_role=ProjectRole.OWNER,
-            )
-            dest_project = await session.scalar(select(Project).where(Project.slug == body.project))
-            if dest_project is None:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, f"no such project: {body.project}")
-            await check_project_access(
-                session,
-                admin,
-                dest_project.id,
-                min_role=ProjectRole.OWNER,
-                not_found=HTTPException(
-                    status.HTTP_404_NOT_FOUND, f"no such project: {body.project}"
-                ),
-            )
-            target_project_id = dest_project.id
-
-        effective_name = body.name if "name" in fields else device.name
-        if effective_name is not None and (
-            "name" in fields or target_project_id != device.project_id
-        ):
-            other = await session.scalar(
-                select(Device.device_id)
-                .where(
-                    func.lower(Device.name) == effective_name.lower(),
-                    Device.project_id == target_project_id,
-                    Device.device_id != device_id,
-                    Device.decommissioned_at.is_(None),
-                )
-                .limit(1)
-            )
-            if other is not None:
-                raise HTTPException(
-                    status.HTTP_409_CONFLICT,
-                    f"name already used by device {other}: {effective_name}",
-                )
-
-        if "group_id" in fields and body.group_id is not None:
-            group = await session.get(DeviceGroup, body.group_id)
-            if group is None or group.project_id != target_project_id:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, f"no such group: {body.group_id}")
-        if "is_dev" in fields and body.is_dev is None:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "is_dev cannot be null")
-        if "stay_awake" in fields and body.stay_awake is None:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "stay_awake cannot be null")
-
-        changed: set[str] = set()
-        if "name" in fields and device.name != body.name:
-            device.name = body.name
-            changed.add("name")
-        if "group_id" in fields and device.group_id != body.group_id:
-            device.group_id = body.group_id
-            changed.add("group_id")
-        if "is_dev" in fields and body.is_dev is not None and device.is_dev != body.is_dev:
-            device.is_dev = body.is_dev
-            changed.add("is_dev")
-        if (
-            "stay_awake" in fields
-            and body.stay_awake is not None
-            and device.stay_awake != body.stay_awake
-        ):
-            device.stay_awake = body.stay_awake
-            changed.add("stay_awake")
-        if "project" in fields and device.project_id != target_project_id:
-            device.project_id = target_project_id
-            changed.add("project")
-            if "group_id" not in fields and device.group_id is not None:
-                device.group_id = None
-                changed.add("group_id")
+        target_project_id = (
+            await _resolve_target_project_id(session, device, body, admin)
+            if "project" in fields
+            else device.project_id
+        )
+        await _validate_device_patch(
+            session,
+            device_id=device_id,
+            device=device,
+            body=body,
+            fields=fields,
+            target_project_id=target_project_id,
+        )
+        changed = _apply_device_patch(device, body, fields, target_project_id)
 
         if changed:
             await emit(
@@ -438,6 +501,9 @@ async def update_device(
                     fw_version=device.fw_version,
                 ),
             )
+            if "stay_awake" in changed or "project" in changed:
+                proj = await session.get(Project, device.project_id)
+                cfg_publish_args = (proj.secrets_rev if proj is not None else 0, device.stay_awake)
             try:
                 await session.commit()
             except IntegrityError as exc:
@@ -452,34 +518,27 @@ async def update_device(
                     ) from None
                 raise HTTPException(status.HTTP_409_CONFLICT, "device update conflict") from None
 
-            if "stay_awake" in changed or "project" in changed:
-                proj = await session.get(Project, device.project_id)
-                secrets_rev = proj.secrets_rev if proj is not None else 0
-                try:
-                    await publisher.publish_cfg(
-                        device_id,
-                        cfg_payload(secrets_rev=secrets_rev, stay_awake=device.stay_awake),
-                    )
-                except CommandPublishError:
-                    logger.warning(
-                        "dn/cfg publish skipped or failed for %s (stay_awake=%s)",
-                        device_id,
-                        device.stay_awake,
-                    )
+    if cfg_publish_args is not None:
+        secrets_rev, stay_awake = cfg_publish_args
+        try:
+            await publisher.publish_cfg(
+                device_id, cfg_payload(secrets_rev=secrets_rev, stay_awake=stay_awake)
+            )
+        except CommandPublishError:
+            logger.warning(
+                "dn/cfg publish skipped or failed for %s (stay_awake=%s)",
+                device_id,
+                stay_awake,
+            )
 
-        deploys = await latest_deploys(session, device_ids=[device_id])
-        commands = await latest_commands(session, device_ids=[device_id])
-        extras = await _health_extras(
-            session, device_ids=[device_id], now=now, window_s=settings.fault_window_s
-        )
-        summary = _device_summary(
+    async with sessionmaker() as session:
+        summary = await _load_single_device_summary(
+            session,
             device,
+            now=now,
             online=is_online(device, now=now, tolerance=settings.presence_tolerance),
-            deploy=_deploy_summary(
-                deploys.get(device_id), confirm_timeout_s=settings.confirm_timeout_s
-            ),
-            extras=extras,
-            last_command=command_summary(commands.get(device_id)),
+            window_s=settings.fault_window_s,
+            confirm_timeout_s=settings.confirm_timeout_s,
         )
 
     logger.info(
@@ -521,21 +580,24 @@ async def _decommission_device_impl(
             min_role=ProjectRole.OPERATOR,
             not_found=_no_such_device(device_id),
         )
-        try:
-            await provisioner.remove_client(device_id)
-        except BrokerProvisioningError as exc:
-            logger.warning("broker client removal failed for %s: %s", device_id, exc)
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="broker unavailable during decommission",
-                headers={"Retry-After": "5"},
-            ) from exc
 
-        try:
-            await publisher.clear_cfg(device_id)
-        except CommandPublishError:
-            logger.warning("dn/cfg retained clear skipped or failed for %s", device_id)
+    try:
+        await provisioner.remove_client(device_id)
+    except BrokerProvisioningError as exc:
+        logger.warning("broker client removal failed for %s: %s", device_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="broker unavailable during decommission",
+            headers={"Retry-After": "5"},
+        ) from exc
 
+    try:
+        await publisher.clear_cfg(device_id)
+    except CommandPublishError:
+        logger.warning("dn/cfg retained clear skipped or failed for %s", device_id)
+
+    async with sessionmaker() as session:
+        device = await _live_device_or_404(session, device_id)
         device.decommissioned_at = now
         device.presence_reported = None
         device.broker_provisioned_at = None
@@ -556,20 +618,13 @@ async def _decommission_device_impl(
             ),
         )
         await session.commit()
-
-        deploys = await latest_deploys(session, device_ids=[device_id])
-        commands = await latest_commands(session, device_ids=[device_id])
-        extras = await _health_extras(
-            session, device_ids=[device_id], now=now, window_s=settings.fault_window_s
-        )
-        summary = _device_summary(
+        summary = await _load_single_device_summary(
+            session,
             device,
+            now=now,
             online=False,
-            deploy=_deploy_summary(
-                deploys.get(device_id), confirm_timeout_s=settings.confirm_timeout_s
-            ),
-            extras=extras,
-            last_command=command_summary(commands.get(device_id)),
+            window_s=settings.fault_window_s,
+            confirm_timeout_s=settings.confirm_timeout_s,
         )
 
     logger.info("device %s decommissioned by %s", device_id, admin.token_id)
@@ -699,7 +754,7 @@ async def dock_sync_device(
     settings: SettingsDep,
     sessionmaker: SessionMakerDep,
 ) -> DockSyncResponse:
-    """Ingest a USB-C dock sync bundle (`link_type: "dock"`, CUJ-3 Steps 5–6).
+    """Ingest a USB-C dock sync bundle (`link_type: "dock"`, CUJ-3 Steps 5-6).
 
     Replays the pit-docked device's `announce`, `statuses` (`up/status`), `telemetry`
     (`up/telemetry` with relative `age_ms`), and `logs` (`up/log` with relative `age_ms`)
@@ -718,93 +773,27 @@ async def dock_sync_device(
             required_scope="deploy",
             not_found=_no_such_device(device_id),
         )
-
-        announce_payload = dict(body.announce) if body.announce is not None else {}
-        if (
-            "device_id" in announce_payload
-            and announce_payload["device_id"] is not None
-            and announce_payload["device_id"] != device_id
-        ):
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
-                f"announce.device_id {announce_payload['device_id']!r} does not match {device_id}",
-            )
-        announce_payload.setdefault("device_id", device_id)
-        announce_payload.setdefault("platform_type", device.platform_type)
-        announce_payload["link_type"] = announce_payload.get("link_type") or "dock"
-        if "fw_version" not in announce_payload and device.fw_version is not None:
-            announce_payload["fw_version"] = device.fw_version
-        if "sub_versions" not in announce_payload and device.sub_versions is not None:
-            announce_payload["sub_versions"] = device.sub_versions
-
-        await handle_up_message(
+        (
+            statuses_recorded,
+            telemetry_batches_recorded,
+            log_batches_recorded,
+        ) = await replay_dock_bundle(
             session,
-            topic=f"ff/v1/d/{device_id}/up/announce",
-            payload=json.dumps(announce_payload, separators=(",", ":")).encode("utf-8"),
-            retained=False,
-            received_at=now,
-            tolerance=settings.presence_tolerance,
+            device=device,
+            body=body,
+            now=now,
             settings=settings,
+            handle_up=handle_up_message,
         )
-
-        statuses_recorded = 0
-        for status_item in body.statuses:
-            ev = await handle_up_message(
-                session,
-                topic=f"ff/v1/d/{device_id}/up/status",
-                payload=json.dumps(status_item, separators=(",", ":")).encode("utf-8"),
-                retained=False,
-                received_at=now,
-                tolerance=settings.presence_tolerance,
-                settings=settings,
-            )
-            if ev is not None:
-                statuses_recorded += 1
-
-        telemetry_batches_recorded = 0
-        for telem_batch in body.telemetry:
-            ev = await handle_up_message(
-                session,
-                topic=f"ff/v1/d/{device_id}/up/telemetry",
-                payload=json.dumps(telem_batch, separators=(",", ":")).encode("utf-8"),
-                retained=False,
-                received_at=now,
-                tolerance=settings.presence_tolerance,
-                settings=settings,
-            )
-            if ev is not None:
-                telemetry_batches_recorded += 1
-
-        log_batches_recorded = 0
-        for log_batch in body.logs:
-            ev = await handle_up_message(
-                session,
-                topic=f"ff/v1/d/{device_id}/up/log",
-                payload=json.dumps(log_batch, separators=(",", ":")).encode("utf-8"),
-                retained=False,
-                received_at=now,
-                tolerance=settings.presence_tolerance,
-                settings=settings,
-            )
-            if ev is not None:
-                log_batches_recorded += 1
-
         await session.commit()
         await session.refresh(device)
-
-        deploys = await latest_deploys(session, device_ids=[device_id])
-        commands = await latest_commands(session, device_ids=[device_id])
-        extras = await _health_extras(
-            session, device_ids=[device_id], now=now, window_s=settings.fault_window_s
-        )
-        summary = _device_summary(
+        summary = await _load_single_device_summary(
+            session,
             device,
+            now=now,
             online=is_online(device, now=now, tolerance=settings.presence_tolerance),
-            deploy=_deploy_summary(
-                deploys.get(device_id), confirm_timeout_s=settings.confirm_timeout_s
-            ),
-            extras=extras,
-            last_command=command_summary(commands.get(device_id)),
+            window_s=settings.fault_window_s,
+            confirm_timeout_s=settings.confirm_timeout_s,
         )
 
     logger.info(

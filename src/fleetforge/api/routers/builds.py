@@ -171,8 +171,7 @@ async def create_build(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="repo_url is required when the project has no configured repo_url",
             )
-        allow_local = bool(getattr(source_fetcher, "allow_local_paths", False))
-        if allow_local and FsPath(effective_repo).exists():
+        if source_fetcher.allow_local_paths and FsPath(effective_repo).exists():
             clean_repo = effective_repo
         else:
             try:
@@ -306,12 +305,11 @@ async def retry_build(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"only failed or cancelled builds can be retried (current status: {prev.status})",
             )
-        allow_local = bool(getattr(source_fetcher, "allow_local_paths", False))
         try:
             clean_ref = validate_git_ref(prev.git_ref)
             clean_repo = (
                 prev.repo_url
-                if (allow_local and FsPath(prev.repo_url).exists())
+                if (source_fetcher.allow_local_paths and FsPath(prev.repo_url).exists())
                 else sanitize_git_repo_url(prev.repo_url, field_name="repo_url")
             )
         except ValueError as exc:

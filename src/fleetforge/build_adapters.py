@@ -68,6 +68,9 @@ class SourceCheckout:
 class SourceFetcher(Protocol):
     """Port for cloning a repository ref into `dest_dir` with `.git` stripped before build."""
 
+    @property
+    def allow_local_paths(self) -> bool: ...
+
     async def fetch(
         self,
         *,

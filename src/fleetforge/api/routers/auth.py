@@ -20,7 +20,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import or_, select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from fleetforge.api.deps import (
     COOKIE_NAME,
@@ -51,6 +51,7 @@ from fleetforge.api.schemas import (
 )
 from fleetforge.auth.cache import VerifiedSecretCache
 from fleetforge.auth.firebase import (
+    FirebaseAuthClient,
     FirebaseAuthError,
     FirebaseIdentity,
     FirebaseInvalidCredentials,
@@ -208,6 +209,90 @@ async def _resolve_invited_firebase_user(
     return user
 
 
+async def _issue_session_cookie(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    response: Response,
+    *,
+    key: str,
+    subject: str,
+    user_id: uuid.UUID | None,
+    session_label: str,
+    ttl_hours: int,
+) -> tuple[uuid.UUID, dt.datetime]:
+    issued = await aissue_token(ADMIN_TOKEN_PREFIX)
+    expires_at = now_utc() + dt.timedelta(hours=ttl_hours)
+    async with sessionmaker() as session:
+        session.add(
+            AdminToken(
+                id=issued.token_id,
+                name=f"{session_label} ({key})",
+                secret_hash=issued.secret_hash,
+                subject=subject,
+                scopes=["admin"],
+                user_id=user_id,
+                expires_at=expires_at,
+            )
+        )
+        await session.commit()
+    response.set_cookie(
+        COOKIE_NAME,
+        issued.token,
+        max_age=ttl_hours * 3600,
+        **COOKIE_KWARGS,
+    )
+    return issued.token_id, expires_at
+
+
+async def _login_via_firebase_password(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    firebase: FirebaseAuthClient,
+    settings: SettingsDep,
+    limiter: FixedWindowLimiter,
+    *,
+    firebase_email: str,
+    password: str,
+    key: str,
+    reservation: float,
+    local_password_failed: bool,
+) -> tuple[uuid.UUID, str]:
+    try:
+        fb_identity = await firebase.sign_in_with_password(
+            firebase_email,
+            password,
+            api_key=settings.firebase_web_api_key or "",
+            project_id=settings.firebase_project_id,
+        )
+    except FirebaseInvalidCredentials:
+        logger.info("firebase login failed for %s from %s", firebase_email, key)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from None
+    except FirebaseAuthError:
+        if not local_password_failed:
+            limiter.release(key, reservation)
+        logger.exception("firebase authentication upstream failure")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Firebase authentication service is unavailable",
+        ) from None
+
+    async with sessionmaker() as session:
+        resolved = await _resolve_invited_firebase_user(
+            session,
+            fb_identity,
+            settings.firebase_superadmin_email_set(),
+            key,
+            limiter,
+            record_on_reject=False,
+        )
+        user_id = resolved.id
+        subject = resolved.username
+        await session.commit()
+    return user_id, subject
+
+
 @router.post(
     "/login",
     response_model=LoginResponse,
@@ -282,44 +367,17 @@ async def login(
             else (identifier if "@" in identifier else None)
         )
         if firebase_email is not None and settings.firebase_web_api_key:
-            try:
-                fb_identity = await firebase.sign_in_with_password(
-                    firebase_email,
-                    body.password,
-                    api_key=settings.firebase_web_api_key,
-                    project_id=settings.firebase_project_id,
-                )
-            except FirebaseInvalidCredentials:
-                logger.info("firebase login failed for %s from %s", firebase_email, key)
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="invalid credentials",
-                    headers={"WWW-Authenticate": "Bearer"},
-                ) from None
-            except FirebaseAuthError:
-                if not local_password_failed:
-                    limiter.release(key, reservation)
-                logger.exception("firebase authentication upstream failure")
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Firebase authentication service is unavailable",
-                ) from None
-
-            async with sessionmaker() as session:
-                try:
-                    resolved = await _resolve_invited_firebase_user(
-                        session,
-                        fb_identity,
-                        settings.firebase_superadmin_email_set(),
-                        key,
-                        limiter,
-                        record_on_reject=False,
-                    )
-                except HTTPException:
-                    raise
-                user_id = resolved.id
-                subject = resolved.username
-                await session.commit()
+            user_id, subject = await _login_via_firebase_password(
+                sessionmaker,
+                firebase,
+                settings,
+                limiter,
+                firebase_email=firebase_email,
+                password=body.password,
+                key=key,
+                reservation=reservation,
+                local_password_failed=local_password_failed,
+            )
         elif user is None and identifier == "admin":
             if settings.admin_password_hash is None:
                 limiter.release(key, reservation)
@@ -346,31 +404,16 @@ async def login(
             )
 
     limiter.release(key, reservation)
-
-    issued = await aissue_token(ADMIN_TOKEN_PREFIX)
-    expires_at = now_utc() + dt.timedelta(hours=settings.session_ttl_hours)
-
-    async with sessionmaker() as session:
-        session.add(
-            AdminToken(
-                id=issued.token_id,
-                name=f"dashboard session ({key})",
-                secret_hash=issued.secret_hash,
-                subject=subject,
-                scopes=["admin"],
-                user_id=user_id,
-                expires_at=expires_at,
-            )
-        )
-        await session.commit()
-
-    response.set_cookie(
-        COOKIE_NAME,
-        issued.token,
-        max_age=settings.session_ttl_hours * 3600,
-        **COOKIE_KWARGS,
+    token_id, expires_at = await _issue_session_cookie(
+        sessionmaker,
+        response,
+        key=key,
+        subject=subject,
+        user_id=user_id,
+        session_label="dashboard session",
+        ttl_hours=settings.session_ttl_hours,
     )
-    logger.info("login succeeded for %s (%s), token %s", subject, key, issued.token_id)
+    logger.info("login succeeded for %s (%s), token %s", subject, key, token_id)
     return LoginResponse(expires_at=expires_at)
 
 
@@ -442,31 +485,16 @@ async def login_firebase(
         await session.commit()
 
     limiter.release(key, reservation)
-
-    issued = await aissue_token(ADMIN_TOKEN_PREFIX)
-    expires_at = now_utc() + dt.timedelta(hours=settings.session_ttl_hours)
-
-    async with sessionmaker() as session:
-        session.add(
-            AdminToken(
-                id=issued.token_id,
-                name=f"firebase session ({key})",
-                secret_hash=issued.secret_hash,
-                subject=subject,
-                scopes=["admin"],
-                user_id=user_id,
-                expires_at=expires_at,
-            )
-        )
-        await session.commit()
-
-    response.set_cookie(
-        COOKIE_NAME,
-        issued.token,
-        max_age=settings.session_ttl_hours * 3600,
-        **COOKIE_KWARGS,
+    token_id, expires_at = await _issue_session_cookie(
+        sessionmaker,
+        response,
+        key=key,
+        subject=subject,
+        user_id=user_id,
+        session_label="firebase session",
+        ttl_hours=settings.session_ttl_hours,
     )
-    logger.info("firebase login succeeded for %s (%s), token %s", subject, key, issued.token_id)
+    logger.info("firebase login succeeded for %s (%s), token %s", subject, key, token_id)
     return LoginResponse(expires_at=expires_at)
 
 
@@ -552,35 +580,20 @@ async def reset_password(
             cache.forget(tid)
 
     limiter.release(key, reservation)
-
-    issued = await aissue_token(ADMIN_TOKEN_PREFIX)
-    expires_at = now_utc() + dt.timedelta(hours=settings.session_ttl_hours)
-
-    async with sessionmaker() as session:
-        session.add(
-            AdminToken(
-                id=issued.token_id,
-                name=f"firebase session ({key})",
-                secret_hash=issued.secret_hash,
-                subject=subject,
-                scopes=["admin"],
-                user_id=user_id,
-                expires_at=expires_at,
-            )
-        )
-        await session.commit()
-
-    response.set_cookie(
-        COOKIE_NAME,
-        issued.token,
-        max_age=settings.session_ttl_hours * 3600,
-        **COOKIE_KWARGS,
+    token_id, expires_at = await _issue_session_cookie(
+        sessionmaker,
+        response,
+        key=key,
+        subject=subject,
+        user_id=user_id,
+        session_label="firebase session",
+        ttl_hours=settings.session_ttl_hours,
     )
     logger.info(
         "firebase password reset & login succeeded for %s (%s), token %s",
         subject,
         key,
-        issued.token_id,
+        token_id,
     )
     return LoginResponse(expires_at=expires_at)
 
@@ -637,6 +650,37 @@ async def me(admin: AdminDep, sessionmaker: SessionMakerDep) -> MeResponse:
     )
 
 
+async def _verify_update_me_current_password(
+    body: SelfProfileUpdate,
+    expected_hash: str | None,
+) -> None:
+    if expected_hash is None:
+        return
+    if body.password is not None and body.current_password is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="current_password is required to change password",
+        )
+    if body.current_password is not None and not await averify_secret(
+        body.current_password, expected_hash
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="current password is incorrect",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def _apply_self_profile_changes(user: User, body: SelfProfileUpdate, pw_hash: str | None) -> None:
+    if "email" in body.model_fields_set:
+        user.email = body.email
+    if "display_name" in body.model_fields_set:
+        user.display_name = body.display_name
+    if pw_hash is not None:
+        user.password_hash = pw_hash
+    user.updated_at = now_utc()
+
+
 @router.patch(
     "/me",
     response_model=MeResponse,
@@ -654,12 +698,11 @@ async def update_me(
     revoked_ids: list[object] = []
 
     async with sessionmaker() as session:
-        user: User | None = None
-        if admin.user_id is not None:
-            user = await session.get(User, admin.user_id)
+        user: User | None = (
+            await session.get(User, admin.user_id) if admin.user_id is not None else None
+        )
         if user is None:
             user = await session.scalar(select(User).where(User.username == admin.subject))
-
         if user is None and not admin.is_superadmin:
             raise FORBIDDEN
 
@@ -671,26 +714,7 @@ async def update_me(
                 or (settings.admin_password_hash if user.username == "admin" else None)
             )
         )
-        if body.password is not None and expected_hash is not None:
-            if body.current_password is None:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="current_password is required to change password",
-                )
-            if not await averify_secret(body.current_password, expected_hash):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="current password is incorrect",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-        elif body.current_password is not None and expected_hash is not None:
-            if not await averify_secret(body.current_password, expected_hash):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="current password is incorrect",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-
+        await _verify_update_me_current_password(body, expected_hash)
         pw_hash = await ahash_secret(body.password) if body.password is not None else None
 
         if user is None:
@@ -710,13 +734,7 @@ async def update_me(
             if tok is not None and tok.user_id is None:
                 tok.user_id = user.id
         else:
-            if "email" in body.model_fields_set:
-                user.email = body.email
-            if "display_name" in body.model_fields_set:
-                user.display_name = body.display_name
-            if pw_hash is not None:
-                user.password_hash = pw_hash
-            user.updated_at = now_utc()
+            _apply_self_profile_changes(user, body, pw_hash)
 
         if pw_hash is not None:
             res = await session.execute(

@@ -10,7 +10,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Path, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from fleetforge.api.deps import (
     FORBIDDEN,
@@ -244,7 +244,7 @@ def _apply_project_patch_fields(
 
 
 async def _trigger_cd_after_update(
-    session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
     *,
     proj: Project,
     admin: AuthContext,
@@ -252,45 +252,47 @@ async def _trigger_cd_after_update(
     publisher: CommandPublisher,
 ) -> tuple[list[str] | None, bool | None]:
     """Deploy matching artifacts or dispatch the project CI webhook after a CD tracking update."""
-    versions = (
-        await session.scalars(
-            select(ArtifactVersion)
-            .where(ArtifactVersion.project_id == proj.id)
-            .order_by(ArtifactVersion.created_at.desc())
-        )
-    ).all()
     matched_by_target: dict[str, str] = {}
-    for ver in versions:
-        if ver.target in matched_by_target:
-            continue
-        if matches_project_tracking(
-            proj,
-            repo_url=ver.repo_url,
-            branch=ver.branch,
-            commit_sha=ver.commit_sha,
-            tag=ver.tag,
-            test_passed=ver.test_passed,
-        ):
-            matched_by_target[ver.target] = ver.version
-
-    if matched_by_target:
-        deployed_ids: list[str] = []
-        for target_chip, ver_str in matched_by_target.items():
-            deployed_list, _ = await deploy_version_to_project_devices(
-                session,
-                project_id=proj.id,
-                version=ver_str,
-                target_filter=proj.auto_deploy_target,
-                apply="auto",
-                override=(),
-                admin=admin,
-                settings=settings,
-                publisher=publisher,
-                target_chip=target_chip,
-                best_effort_broker=True,
+    deployed_ids: list[str] = []
+    async with sessionmaker() as session:
+        versions = (
+            await session.scalars(
+                select(ArtifactVersion)
+                .where(ArtifactVersion.project_id == proj.id)
+                .order_by(ArtifactVersion.created_at.desc())
             )
-            deployed_ids.extend(d.device_id for d in deployed_list)
-        return deployed_ids, None
+        ).all()
+        for ver in versions:
+            if ver.target in matched_by_target:
+                continue
+            if matches_project_tracking(
+                proj,
+                repo_url=ver.repo_url,
+                branch=ver.branch,
+                commit_sha=ver.commit_sha,
+                tag=ver.tag,
+                test_passed=ver.test_passed,
+            ):
+                matched_by_target[ver.target] = ver.version
+
+        if matched_by_target:
+            for target_chip, ver_str in matched_by_target.items():
+                deployed_list, _ = await deploy_version_to_project_devices(
+                    session,
+                    project_id=proj.id,
+                    version=ver_str,
+                    target_filter=proj.auto_deploy_target,
+                    apply="auto",
+                    override=(),
+                    admin=admin,
+                    settings=settings,
+                    publisher=publisher,
+                    target_chip=target_chip,
+                    best_effort_broker=True,
+                )
+                deployed_ids.extend(d.device_id for d in deployed_list)
+            return deployed_ids, None
+
     if proj.ci_webhook_url:
         return None, await _trigger_ci_webhook(proj, settings=settings)
     return None, None
@@ -330,33 +332,31 @@ async def update_project(
         _apply_project_patch_fields(proj, body, fields, settings)
         await session.commit()
 
-        auto_deployed: list[str] | None = None
-        webhook_triggered: bool | None = None
-        if (
-            cd_changed
-            and proj.track_mode != "off"
-            and proj.auto_deploy_target in ("dev", "all")
-            and proj.track_ref
-        ):
-            try:
-                auto_deployed, webhook_triggered = await _trigger_cd_after_update(
-                    session, proj=proj, admin=admin, settings=settings, publisher=publisher
-                )
-            except RolloutValidationError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-                ) from None
-            except (RolloutBrokerError, ArtifactUrlNotConfiguredError) as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
-                ) from None
+    auto_deployed: list[str] | None = None
+    webhook_triggered: bool | None = None
+    if (
+        cd_changed
+        and proj.track_mode != "off"
+        and proj.auto_deploy_target in ("dev", "all")
+        and proj.track_ref
+    ):
+        try:
+            auto_deployed, webhook_triggered = await _trigger_cd_after_update(
+                sessionmaker, proj=proj, admin=admin, settings=settings, publisher=publisher
+            )
+        except RolloutValidationError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+        except (RolloutBrokerError, ArtifactUrlNotConfiguredError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            ) from None
 
-        return _project_summary(
-            proj,
-            role=ProjectRole.OWNER.value,
-            auto_deployed_devices=auto_deployed,
-            ci_webhook_triggered=webhook_triggered,
-        )
+    return _project_summary(
+        proj,
+        role=ProjectRole.OWNER.value,
+        auto_deployed_devices=auto_deployed,
+        ci_webhook_triggered=webhook_triggered,
+    )
 
 
 @router.post(

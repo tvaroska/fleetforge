@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import base64
 import binascii
+import datetime as dt
 import hashlib
 import hmac
+import json
+from collections.abc import Awaitable, Callable, Sequence
 
 from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fleetforge.api.deps import AuthContext
-from fleetforge.api.schemas import CommandSummary
+from fleetforge.api.schemas import CommandSummary, DockSyncRequest
 from fleetforge.api.schemas import DeploySender as DeploySenderSchema
+from fleetforge.config import Settings
 from fleetforge.db.models import AdminToken, Device
 from fleetforge.deploys import DeploySender
 from fleetforge.device_commands import CommandSnapshot
@@ -102,3 +106,102 @@ async def authenticate_device_basic(
     ):
         return None
     return device
+
+
+async def _replay_dock_messages(
+    session: AsyncSession,
+    *,
+    device_id: str,
+    topic_suffix: str,
+    items: Sequence[dict[str, object]],
+    now: dt.datetime,
+    tolerance: float,
+    settings: Settings,
+    handle_up: Callable[..., Awaitable[object | None]],
+) -> int:
+    recorded = 0
+    topic = f"ff/v1/d/{device_id}/up/{topic_suffix}"
+    for item in items:
+        ev = await handle_up(
+            session,
+            topic=topic,
+            payload=json.dumps(item, separators=(",", ":")).encode("utf-8"),
+            retained=False,
+            received_at=now,
+            tolerance=tolerance,
+            settings=settings,
+        )
+        if ev is not None:
+            recorded += 1
+    return recorded
+
+
+async def replay_dock_bundle(
+    session: AsyncSession,
+    *,
+    device: Device,
+    body: DockSyncRequest,
+    now: dt.datetime,
+    settings: Settings,
+    handle_up: Callable[..., Awaitable[object | None]],
+) -> tuple[int, int, int]:
+    """Validate and replay a pit-docked device's announce, status, telemetry, and log batches."""
+    device_id = device.device_id
+    announce_payload = dict(body.announce) if body.announce is not None else {}
+    if (
+        "device_id" in announce_payload
+        and announce_payload["device_id"] is not None
+        and announce_payload["device_id"] != device_id
+    ):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"announce.device_id {announce_payload['device_id']!r} does not match {device_id}",
+        )
+    announce_payload.setdefault("device_id", device_id)
+    announce_payload.setdefault("platform_type", device.platform_type)
+    announce_payload["link_type"] = announce_payload.get("link_type") or "dock"
+    if "fw_version" not in announce_payload and device.fw_version is not None:
+        announce_payload["fw_version"] = device.fw_version
+    if "sub_versions" not in announce_payload and device.sub_versions is not None:
+        announce_payload["sub_versions"] = device.sub_versions
+
+    await handle_up(
+        session,
+        topic=f"ff/v1/d/{device_id}/up/announce",
+        payload=json.dumps(announce_payload, separators=(",", ":")).encode("utf-8"),
+        retained=False,
+        received_at=now,
+        tolerance=settings.presence_tolerance,
+        settings=settings,
+    )
+    statuses_recorded = await _replay_dock_messages(
+        session,
+        device_id=device_id,
+        topic_suffix="status",
+        items=body.statuses,
+        now=now,
+        tolerance=settings.presence_tolerance,
+        settings=settings,
+        handle_up=handle_up,
+    )
+    telemetry_batches_recorded = await _replay_dock_messages(
+        session,
+        device_id=device_id,
+        topic_suffix="telemetry",
+        items=body.telemetry,
+        now=now,
+        tolerance=settings.presence_tolerance,
+        settings=settings,
+        handle_up=handle_up,
+    )
+    log_batches_recorded = await _replay_dock_messages(
+        session,
+        device_id=device_id,
+        topic_suffix="log",
+        items=body.logs,
+        now=now,
+        tolerance=settings.presence_tolerance,
+        settings=settings,
+        handle_up=handle_up,
+    )
+    return statuses_recorded, telemetry_batches_recorded, log_batches_recorded
