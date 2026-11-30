@@ -114,7 +114,7 @@ def default_efuse(target: str) -> bytes:
         raise ImageError("IDF_PATH is unset: this script runs inside the ESP-IDF image")
     sys.path.insert(0, str(Path(idf_path) / "tools"))
     try:
-        from idf_py_actions.qemu_ext import QEMU_TARGETS  # noqa: PLC0415
+        from idf_py_actions.qemu_ext import QEMU_TARGETS
     except ImportError as exc:  # pragma: no cover - only reachable on an IDF bump
         raise ImageError(f"cannot import qemu_ext from {idf_path}: {exc}") from exc
     if target not in QEMU_TARGETS:
@@ -141,7 +141,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
     print(f"qemu_image: {manifest['target']} -> {args.out}")
     for offset, source in placed:
         print(f"  0x{offset:06x}  {source.name}")
-    result = subprocess.run(argv, check=False)  # noqa: S603
+    result = subprocess.run(argv, check=False)
     if result.returncode != 0:
         return result.returncode
     os.chmod(args.out, FILE_MODE)

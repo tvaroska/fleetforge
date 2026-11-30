@@ -79,7 +79,7 @@ TEST_PASSWORD_HASH = hash_secret(TEST_PASSWORD)
 # the origin it mints them for. Constants, not random values: a test that asserts on a
 # URL needs the same secret the app used, and a fixed secret makes a failure diff
 # readable. Nothing here is a credential — the app under test is the only verifier.
-TEST_ARTIFACT_URL_SECRET = "test-artifact-url-secret"  # noqa: S105 - test fixture, not a credential
+TEST_ARTIFACT_URL_SECRET = "test-artifact-url-secret"
 TEST_PUBLIC_BASE_URL = "https://downloads.test"
 
 
@@ -556,5 +556,5 @@ class FakeCommandPublisher:
     @property
     def last(self) -> dict[str, Any]:
         """The most recent payload; fails the test loudly if nothing was published."""
-        assert self.published, "nothing was published"  # noqa: S101 - a test helper
+        assert self.published, "nothing was published"
         return self.published[-1][1]

@@ -226,7 +226,7 @@ async def object_store_handle(
         yield handle
     finally:
         for key in handle.created_keys:
-            with contextlib.suppress(Exception):  # noqa: BLE001 - best-effort test cleanup
+            with contextlib.suppress(Exception):
                 await store.delete(key)
 
 

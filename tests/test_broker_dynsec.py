@@ -50,7 +50,7 @@ from tests.conftest import capture_logs
 from tests.doubles import FakeDynsecSession
 
 DEVICE_ID = "a4cf12b3de90"
-PASSWORD = "s3cret-broker-password"  # noqa: S105 - a fixture value, not a credential
+PASSWORD = "s3cret-broker-password"
 CORRELATION = "c0ffee"
 
 # Mosquitto 2.0's actual wording when `createClient` hits a taken username.

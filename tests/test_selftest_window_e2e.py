@@ -116,7 +116,7 @@ def test_check_selftest() -> None:
 
 
 def test_find_secrets() -> None:
-    password = "hunter2-correct-horse"  # noqa: S105 - a fixture value
+    password = "hunter2-correct-horse"
     assert (
         e2e.find_secrets(
             "login    admin session acquired (the ffa_ token is never printed)", password

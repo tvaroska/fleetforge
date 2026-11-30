@@ -88,7 +88,7 @@ async def _rollout_reconcile_loop(
                 )
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.warning("rollout reconcile tick failed", exc_info=True)
 
 

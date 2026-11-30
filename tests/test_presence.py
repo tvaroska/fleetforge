@@ -14,7 +14,7 @@ from fleetforge.presence import is_online
 
 NOW = dt.datetime(2026, 9, 8, 12, 0, tzinfo=dt.UTC)
 TOLERANCE = 2.5
-WAKE_S = 600  # 10 minutes; 2.5 × => the boundary is exactly 25 minutes
+WAKE_S = 600  # 10 minutes; 2.5x => the boundary is exactly 25 minutes
 
 
 def device(**overrides: object) -> Device:

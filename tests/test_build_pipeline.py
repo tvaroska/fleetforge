@@ -280,7 +280,7 @@ class TestBuildSecurityAndCacheKey:
         hits: list[str] = []
 
         class RedirectHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 hits.append(self.path)
                 if self.path.startswith("/redirect.git"):
                     self.send_response(302)

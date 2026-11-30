@@ -68,7 +68,7 @@ async def add_artifact(
     version: str = VERSION,
     layout: str | None = LAYOUT,
     has_lib_marker: bool | None = None,
-    sig: str | None | object = _DEFAULT_SIG,
+    sig: str | object | None = _DEFAULT_SIG,
 ) -> None:
     """Insert an artifact row and its `(target, version)` label directly."""
     resolved_sig: str | None
@@ -148,4 +148,4 @@ async def events(session: AsyncSession) -> list[dict[str, Any]]:
             )
         )
     ).all()
-    return [dict(row._mapping) for row in rows]  # noqa: SLF001
+    return [dict(row._mapping) for row in rows]

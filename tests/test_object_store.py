@@ -53,7 +53,7 @@ from tests.conftest import capture_logs, client_for, settings_for_tests
 
 PREFIX = "fleetforge/"
 BUCKET = "artifacts"
-SECRET_KEY = "s3-secret-nobody-should-ever-log"  # noqa: S105 - a fake, and that is the point
+SECRET_KEY = "s3-secret-nobody-should-ever-log"
 # The prefix-scoped production principal (S0-infra-5). An EMAIL, never a credential.
 TARGET_SA = "fleetforge-artifacts@btvaroska.iam.gserviceaccount.com"
 
@@ -905,7 +905,7 @@ async def test_gcs_signed_url_does_not_block_the_event_loop() -> None:
         timeout_s=0.05,
     )
     try:
-        with pytest.raises(ObjectStoreError, match="gcs signed_url of .* timed out"):
+        with pytest.raises(ObjectStoreError, match=r"gcs signed_url of .* timed out"):
             await store.signed_url("a.bin")
     finally:
         unblock.set()
@@ -928,7 +928,7 @@ async def test_gcs_a_slow_bucket_factory_times_out() -> None:
         timeout_s=0.05,
     )
     try:
-        with pytest.raises(ObjectStoreError, match="gcs get of .* timed out"):
+        with pytest.raises(ObjectStoreError, match=r"gcs get of .* timed out"):
             await store.get("a.bin")
     finally:
         unblock.set()

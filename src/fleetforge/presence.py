@@ -5,7 +5,7 @@
 * **`always_on`** → the retained `up/presence` value (and therefore the LWT) is
   authoritative. Offline within seconds of the socket dropping.
 * **`sleepy`** → the LWT fires on every normal sleep and means nothing, so presence
-  is `now - last_seen < tolerance × expected_wake_interval_s`.
+  is `now - last_seen < tolerance * expected_wake_interval_s`.
 
 Two rules no caller may re-derive:
 

@@ -224,7 +224,7 @@ async def test_the_client_uses_the_commander_credential_and_a_unique_identifier(
     first = mqtt_command_client(settings)
     second = mqtt_command_client(settings)
 
-    assert first._client._username == b"ff-commander"  # noqa: SLF001 - paho has no accessor
+    assert first._client._username == b"ff-commander"
     # Two workers sharing an MQTT client id kick each other off mid-command.
     assert first.identifier != second.identifier
     assert first.identifier.startswith("fleetforge-cmd-")

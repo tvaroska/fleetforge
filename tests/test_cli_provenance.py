@@ -716,7 +716,7 @@ async def test_wake_aware_url_ttl_and_on_wake_stage_republish() -> None:
 def test_verify_artifact_url_enforces_hmac_signature_and_expiry() -> None:
     """Offline guard for `artifact_urls.verify_artifact_url` MAC and expiry checks."""
     digest = "a" * 64
-    secret = "test-url-secret-0123456789abcdef"  # noqa: S105
+    secret = "test-url-secret-0123456789abcdef"
     t0 = dt.datetime(2026, 11, 26, 12, 0, 0, tzinfo=dt.UTC)
     url = mint_artifact_url(
         "https://fleet.example.com",

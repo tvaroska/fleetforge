@@ -411,7 +411,7 @@ class LinkProfile:
         """The delay to apply before the next publish, in seconds."""
         if not self.is_slow:
             return 0.0
-        return self._random.uniform(SLOW_MIN_DELAY_S, SLOW_MAX_DELAY_S)  # noqa: S311
+        return self._random.uniform(SLOW_MIN_DELAY_S, SLOW_MAX_DELAY_S)
 
     def enroll_delay(self) -> float:
         """The delay around the enroll POST — one draw plus the first-contact penalty."""

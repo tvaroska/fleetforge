@@ -11,7 +11,7 @@ running stack:
 
 0. GET `{PUBLIC_BASE_URL}/v1/readyz` and require 200. That is the **API's** view of its
    own configuration — it catches an API container missing `PUBLIC_BASE_URL` even when
-   this environment has one, which steps 1–4 cannot (the download endpoint never reads
+   this environment has one, which steps 1-4 cannot (the download endpoint never reads
    it; only the deploy that mints the link does);
 1. write a fixed probe blob through `put_blob` (content-addressed, so re-running is a
    no-op and nothing accumulates — one 40-byte object, ever, per store);

@@ -1,5 +1,4 @@
-# ruff: noqa: S310, S603, S607
-"""Phase 2a–2e QEMU board step runners (`phase_enroll`, `phase_ota`, `phase_rollback`, `phase_selftest_rollback`).
+"""Phase 2a-2e QEMU board step runners (`phase_enroll`, `phase_ota`, `phase_rollback`, `phase_selftest_rollback`).
 
 Stdlib-only: never imports `fleetforge`.
 """

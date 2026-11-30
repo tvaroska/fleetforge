@@ -39,7 +39,7 @@ from fleetforge.artifact_urls import (
 
 SHA256 = "a" * 63 + "b"
 OTHER_SHA256 = "c" * 63 + "d"
-SECRET = "unit-test-secret"  # noqa: S105 - a test fixture, not a credential
+SECRET = "unit-test-secret"
 BASE_URL = "https://downloads.test"
 NOW = dt.datetime(2026, 9, 17, 12, 0, 0, tzinfo=dt.UTC)
 

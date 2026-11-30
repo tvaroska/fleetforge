@@ -213,5 +213,5 @@ def public_https_transport(*, limits: Any = None, field_name: str = "url") -> An
         if limits is not None
         else httpx.AsyncHTTPTransport()
     )
-    transport._pool._network_backend = _PublicOnlyNetworkBackend()  # noqa: SLF001
+    transport._pool._network_backend = _PublicOnlyNetworkBackend()
     return transport

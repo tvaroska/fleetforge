@@ -6,6 +6,7 @@ Stdlib-only: never imports `fleetforge`.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -120,7 +121,7 @@ def steps_in_order(steps: Sequence[str], names: Sequence[str]) -> bool:
     if any(name not in steps for name in names):
         return False
     firsts = [steps.index(name) for name in names]
-    return all(a < b for a, b in zip(firsts, firsts[1:], strict=False))
+    return all(a < b for a, b in itertools.pairwise(firsts))
 
 
 def check_selftest(deploy: dict[str, Any] | None, expected: dict[str, Any] | None) -> str | None:
@@ -189,7 +190,7 @@ class Api:
             else urllib.request.build_opener()
         )
         try:
-            with opener.open(request, timeout=30) as response:  # noqa: S310
+            with opener.open(request, timeout=30) as response:
                 raw, status, headers = response.read(), response.status, response.headers
         except urllib.error.HTTPError as error:
             raw, status, headers = error.read(), error.code, error.headers

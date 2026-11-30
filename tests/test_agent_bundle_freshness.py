@@ -28,7 +28,7 @@ def _git(repo: Path, *args: str, skip_config: bool = False) -> subprocess.Comple
             ["-c", "user.name=test", "-c", "user.email=test@test", "-c", "commit.gpgsign=false"]
         )
     cmd.extend(["-C", str(repo), *args])
-    return subprocess.run(cmd, capture_output=True, text=True, check=True)  # noqa: S603,S607
+    return subprocess.run(cmd, capture_output=True, text=True, check=True)  # noqa: S603
 
 
 def _write_manifest(bundle_dir: Path, source_commit: str, built_at: str, target: str) -> None:

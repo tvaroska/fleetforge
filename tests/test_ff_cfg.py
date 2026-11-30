@@ -33,7 +33,7 @@ import zlib
 from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import pytest
 
@@ -233,7 +233,12 @@ class TestKnownNetworks:
     """
 
     PSK = "hunter2-not-real"
-    BASE = {**MINIMAL, "link": "wifi", "ssid": "home", "psk": "top-secret-psk"}
+    BASE: ClassVar[dict[str, object]] = {
+        **MINIMAL,
+        "link": "wifi",
+        "ssid": "home",
+        "psk": "top-secret-psk",
+    }
 
     def _refused(self, fields: Mapping[str, object], match: str) -> None:
         with pytest.raises(ff_cfg.ConfigError, match=match) as info:

@@ -34,7 +34,7 @@ class StaleBundle(RuntimeError):
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """Run a git command in the given repo. Never shell out."""
-    # noqa: S603,S607 - fixed argv, no shell
+
     return subprocess.run(
         ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False
     )

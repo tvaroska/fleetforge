@@ -15,7 +15,7 @@ cs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cs)
 
 
-def test_parse_meminfo():
+def test_parse_meminfo() -> None:
     """Parse /proc/meminfo fixture."""
     fixture = """MemTotal:        4014080 kB
 MemFree:         1692128 kB
@@ -34,7 +34,7 @@ SwapFree:        2085888 kB
     assert result["SwapFree"] == 2085888 * 1024
 
 
-def test_parse_vmstat():
+def test_parse_vmstat() -> None:
     """Parse /proc/vmstat fixture and delta arithmetic."""
     fixture1 = """pswpin 100
 pswpout 500
@@ -59,7 +59,7 @@ pgsteal_direct 45
     assert result2["pgmajfault"] - result1["pgmajfault"] == 12
 
 
-def test_parse_memory_events():
+def test_parse_memory_events() -> None:
     """Parse cgroup memory.events fixture."""
     fixture = """low 0
 high 0
@@ -73,7 +73,7 @@ oom_kill 0
     assert result["oom_kill"] == 0
 
 
-def test_parse_memory_stat():
+def test_parse_memory_stat() -> None:
     """Parse cgroup memory.stat fixture."""
     fixture = """anon 188743680
 file 5242880
@@ -83,7 +83,7 @@ file 5242880
     assert result["file"] == 5242880
 
 
-def test_unlimited_container_no_division_by_zero():
+def test_unlimited_container_no_division_by_zero() -> None:
     """Container with memory.max='max' does not cause ZeroDivisionError."""
     # Simulate a container with no limit
     container = cs.ContainerInfo(
@@ -140,12 +140,12 @@ def test_unlimited_container_no_division_by_zero():
         )
     ]
 
-    verdict, reasons = cs.compute_verdict([container], host_info, host_samples)
+    verdict, _reasons = cs.compute_verdict([container], host_info, host_samples)
     # Should complete without error; verdict is OK (no tight/fail conditions)
     assert verdict in ("OK", "TIGHT", "FAIL")
 
 
-def test_verdict_oom_kill_is_fail():
+def test_verdict_oom_kill_is_fail() -> None:
     """Verdict is FAIL if any container has oom_kill > 0."""
     container = cs.ContainerInfo(
         id="abc123",
@@ -205,7 +205,7 @@ def test_verdict_oom_kill_is_fail():
     assert any("oom" in r.lower() for r in reasons)
 
 
-def test_verdict_peak_85_percent_is_tight():
+def test_verdict_peak_85_percent_is_tight() -> None:
     """Verdict is TIGHT if peak >= 85% of limit."""
     container = cs.ContainerInfo(
         id="abc123",
@@ -266,7 +266,7 @@ def test_verdict_peak_85_percent_is_tight():
     assert any("peak" in r.lower() and "%" in r for r in reasons)
 
 
-def test_verdict_all_clear_is_ok():
+def test_verdict_all_clear_is_ok() -> None:
     """Verdict is OK when no tight/fail conditions are met."""
     container = cs.ContainerInfo(
         id="abc123",
@@ -327,7 +327,7 @@ def test_verdict_all_clear_is_ok():
     assert len(reasons) == 0
 
 
-def test_bytes_to_mib_formatting():
+def test_bytes_to_mib_formatting() -> None:
     """Byte→MiB formatting is stable (no locale, no float drift)."""
     # 1 MiB exactly
     assert cs.format_mib(1024 * 1024) == "1.0M"

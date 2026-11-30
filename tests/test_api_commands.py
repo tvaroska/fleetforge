@@ -102,7 +102,7 @@ async def command_rows(session: AsyncSession) -> list[dict[str, Any]]:
             )
         )
     ).all()
-    return [dict(row._mapping) for row in rows]  # noqa: SLF001 - the documented Row accessor
+    return [dict(row._mapping) for row in rows]
 
 
 async def staged_deploy(

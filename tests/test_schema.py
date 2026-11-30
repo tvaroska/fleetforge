@@ -185,7 +185,7 @@ async def test_concurrent_alembic_upgrades_serialize_with_advisory_lock(
                     )
                 finally:
                     if not unlocked:
-                        with contextlib.suppress(Exception):  # noqa: BLE001
+                        with contextlib.suppress(Exception):
                             await lock_conn.execute(
                                 text("SELECT pg_advisory_unlock(:key)"),
                                 {"key": ALEMBIC_ADVISORY_LOCK_KEY},

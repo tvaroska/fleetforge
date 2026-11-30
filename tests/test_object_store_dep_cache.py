@@ -22,7 +22,7 @@ S3 = {
     "s3_endpoint_url": "http://minio:9000",
     "s3_bucket": "artifacts",
     "s3_access_key": "fleetforge",
-    "s3_secret_key": "fake-not-a-secret",  # noqa: S106
+    "s3_secret_key": "fake-not-a-secret",
 }
 
 

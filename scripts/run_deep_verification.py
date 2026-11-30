@@ -341,7 +341,7 @@ def _compile_and_run_c_driver(tmp: Path, cases: Sequence[_DeltaCase]) -> bytes:
     cflags = ["-std=c99", "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
     wflags = ["-Wall", "-Wextra", "-Werror", f"-I{c_dir}"]
     cmd = ["gcc", *cflags, *wflags, str(c_dir / "ff_delta.c"), str(drv_c), "-o", str(drv_bin)]
-    comp = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603,S607
+    comp = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
     if comp.returncode != 0:
         raise RuntimeError(f"ASan/UBSan gcc build failed:\n{comp.stderr}")
 

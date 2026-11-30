@@ -103,7 +103,7 @@ class Settings(BaseSettings):
     # --- Ingestor / derived presence (R0-be-3) --------------------------------
     # A sleepy device is offline once `now - last_seen > tolerance *
     # expected_wake_interval_s`. 2.5 comes from spec/prd.md → Requirements &
-    # targets → Timing ("Offline shows in dashboard — sleepy: 2.5 ×
+    # targets → Timing ("Offline shows in dashboard — sleepy: 2.5x
     # expected_wake_interval_s since last_seen"). One number, one place: the API's
     # device list (R0-be-5/R0-fe-2) reads the same setting through
     # `fleetforge.presence.is_online`, never its own literal. `always_on` presence

@@ -159,7 +159,7 @@ def get_host_info() -> dict[str, Any]:
     swappiness = None
     try:
         result = subprocess.run(
-            ["sysctl", "-n", "vm.swappiness"],  # noqa: S603,S607 - fixed argv, no shell
+            ["sysctl", "-n", "vm.swappiness"],  # noqa: S607 - fixed argv, no shell
             capture_output=True,
             text=True,
             timeout=2,
@@ -222,7 +222,7 @@ def get_container_list(match_filter: str | None = None) -> list[ContainerInfo]:
     """Get list of running containers via docker."""
     # Get container IDs and names
     result = subprocess.run(
-        ["docker", "ps", "--format", "{{.ID}} {{.Names}}"],  # noqa: S603,S607 - fixed argv, no shell
+        ["docker", "ps", "--format", "{{.ID}} {{.Names}}"],  # noqa: S607 - fixed argv, no shell
         capture_output=True,
         text=True,
         check=True,
@@ -250,8 +250,8 @@ def get_container_list(match_filter: str | None = None) -> list[ContainerInfo]:
     # Get full container info via docker inspect
     all_ids = [c["id"] for c in containers]
     inspect_format = "{{.Id}}\t{{.Name}}\t{{.HostConfig.Memory}}\t{{.RestartCount}}\t{{.State.OOMKilled}}\t{{.Config.Image}}"
-    result = subprocess.run(  # noqa: S603,S607 - fixed argv, no shell
-        ["docker", "inspect", "--format", inspect_format] + all_ids,
+    result = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        ["docker", "inspect", "--format", inspect_format, *all_ids],  # noqa: S607
         capture_output=True,
         text=True,
         check=True,

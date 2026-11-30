@@ -6,6 +6,7 @@ Stdlib-only: never imports `fleetforge`. Shared by `scripts/lib_quickstart.py` a
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import subprocess
@@ -370,7 +371,7 @@ def steps_in_order(steps: Sequence[str], names: Sequence[str]) -> bool:
     if any(name not in steps for name in names):
         return False
     firsts = [steps.index(name) for name in names]
-    return all(a < b for a, b in zip(firsts, firsts[1:], strict=False))
+    return all(a < b for a, b in itertools.pairwise(firsts))
 
 
 def check_window_log(text: str, cmd_id: str, command_id: str) -> str:

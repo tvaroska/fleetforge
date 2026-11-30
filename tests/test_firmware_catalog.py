@@ -250,7 +250,7 @@ class TestRejections:
 
     def test_a_directory_with_no_manifest_is_refused(self, tmp_path: Path) -> None:
         (tmp_path / "esp32").mkdir()
-        with pytest.raises(AgentBundleError, match="manifest.json"):
+        with pytest.raises(AgentBundleError, match=r"manifest\.json"):
             load_bundle_dir(tmp_path / "esp32")
 
     def test_a_missing_directory_is_refused(self, tmp_path: Path) -> None:

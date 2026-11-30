@@ -575,7 +575,7 @@ class TestLibBundle:
     def test_it_refuses_a_stale_factory_image(self, tmp_path: Path) -> None:
         build = _build(tmp_path)
         (build / "partitions.bin").write_bytes(_table(ADR_ROWS[::-1]))
-        with pytest.raises(lib_bundle.BuildError, match="does not hold partitions.bin"):
+        with pytest.raises(lib_bundle.BuildError, match=r"does not hold partitions\.bin"):
             lib_bundle.build_bundle(build, tmp_path / "bundle")
 
     def test_it_never_writes_into_agent_dist(self) -> None:

@@ -170,7 +170,7 @@ def _post_identity_toolkit(endpoint: str, api_key: str, payload: dict[str, Any])
         if exc.code in (400, 401, 403) and any(code in msg for code in _INVALID_CREDENTIAL_CODES):
             raise FirebaseInvalidCredentials("invalid email or password") from None
         raise FirebaseAuthError(f"Firebase Identity Toolkit returned HTTP {exc.code}") from None
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise FirebaseAuthError("could not reach Firebase Identity Toolkit") from exc
 
 
@@ -181,7 +181,7 @@ def _verify_token_sync(token: str, project_id: str) -> FirebaseIdentity:
             google_requests.Request(),
             audience=project_id,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise FirebaseInvalidCredentials("invalid or expired Firebase ID token") from exc
 
     # google-auth checks signature, exp/iat and aud only; the rest is ours.

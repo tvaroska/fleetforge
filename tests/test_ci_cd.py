@@ -257,7 +257,7 @@ def test_gate_fails_when_database_tests_cannot_run() -> None:
     base_env.pop("CI", None)
     base_env["TEST_DATABASE_URL"] = "postgresql+asyncpg://unused:unused@127.0.0.1:1/fleetforge_test"
 
-    proc_no_db = subprocess.run(  # noqa: S603
+    proc_no_db = subprocess.run(
         [
             sys.executable,
             "-m",

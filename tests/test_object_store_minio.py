@@ -95,7 +95,7 @@ async def test_minio_round_trip() -> None:
         # Idempotent by contract — the retry path must not fail.
         await store.delete(key)
     finally:
-        with contextlib.suppress(Exception):  # noqa: BLE001 - best-effort cleanup only
+        with contextlib.suppress(Exception):
             await store.delete(key)
 
 
@@ -115,7 +115,7 @@ async def test_minio_signed_url_expires() -> None:
             _fetch(url)
         assert excinfo.value.code == 403
     finally:
-        with contextlib.suppress(Exception):  # noqa: BLE001 - best-effort cleanup only
+        with contextlib.suppress(Exception):
             await store.delete(key)
 
 
@@ -149,7 +149,7 @@ async def test_minio_blob_round_trip_serves_the_immutable_cache_control() -> Non
         assert await store.get(key) == payload
     finally:
         if key:
-            with contextlib.suppress(Exception):  # noqa: BLE001 - best-effort cleanup only
+            with contextlib.suppress(Exception):
                 await store.delete(key)
 
 

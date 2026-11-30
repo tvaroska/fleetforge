@@ -73,7 +73,7 @@ FLASH_CHIP_SIZE_MAX = 0xFFFF_FFFF
 RESET_REASON_MAX_CHARS = 16
 
 # Exactly 64 lowercase hex characters, used with `fullmatch`. An explicit class on
-# purpose: `\d` would accept Unicode digits such as "٠", and `re.match(...$)` would
+# purpose: `\d` would accept Unicode digits such as U+0660 (Arabic-Indic 0), and `re.match(...$)` would
 # accept a trailing newline. The class also keeps out NUL and lone surrogates, which
 # PostgreSQL TEXT and asyncpg would refuse.
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")

@@ -117,7 +117,7 @@ def verify(bundle_dir: Path, *, production: bool = False) -> dict[str, Any]:
             "would have nowhere to put its ff_cfg blob"
         )
     print(
-        f"  0x{int(config['offset']):06x}  {str(config['label']):<22} "
+        f"  0x{int(config['offset']):06x}  {config['label']!s:<22} "
         f"{int(config['size']):>8} B  config partition (written per board)"
     )
 

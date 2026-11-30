@@ -1,6 +1,6 @@
 """`GET /v1/agent/*` — the prebuilt agent images the browser flasher writes to a board.
 
-`spec/flows.md` Flow 1 steps 3–4: the operator plugs a board in, the dashboard asks for a
+`spec/flows.md` Flow 1 steps 3-4: the operator plugs a board in, the dashboard asks for a
 chip target, and the browser flashes "the matching prebuilt agent". This router is what
 `R0-fe-3`'s `esptool-js` page reads: one call for the manifest (offsets, sizes, sha256s,
 chip family), then one call per part for the bytes.

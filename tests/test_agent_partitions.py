@@ -34,6 +34,7 @@ constant it guards. The single exception is `spec/device-protocol.md`, which is 
 text — the spec is the contract, and this is the one place the two are allowed to meet.
 """
 
+import itertools
 import re
 from pathlib import Path
 
@@ -173,7 +174,7 @@ class TestPartitionTable:
 
     def test_no_partition_overlaps_its_neighbour(self) -> None:
         rows = sorted(_rows(PARTITIONS_CSV), key=lambda row: row[3])
-        for earlier, later in zip(rows, rows[1:], strict=False):
+        for earlier, later in itertools.pairwise(rows):
             assert earlier[3] + earlier[4] <= later[3], f"{earlier[0]} overlaps {later[0]}"
 
     def test_there_is_no_factory_partition(self) -> None:

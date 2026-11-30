@@ -123,7 +123,7 @@ async def artifact() -> AsyncGenerator[tuple[str, bytes], None]:
     try:
         yield digest_bytes(payload), payload
     finally:
-        with contextlib.suppress(Exception):  # noqa: BLE001 - best-effort cleanup only
+        with contextlib.suppress(Exception):
             await store.delete(key)
 
 

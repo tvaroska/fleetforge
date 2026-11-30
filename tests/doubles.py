@@ -46,7 +46,7 @@ from fleetforge.simulator.state import Credential
 ESP_IMAGE_MAGIC = 0xE9
 MIN_ESP_APP_BYTES = 32
 
-SECRET = "brk-pw-2f9d1c-DO-NOT-LOG"  # noqa: S105
+SECRET = "brk-pw-2f9d1c-DO-NOT-LOG"
 FIRMWARE = b"\xe9\x06\x02\x20" + b"firmware bytes, opaque to the board" * 29
 FIRMWARE_SHA256 = hashlib.sha256(FIRMWARE).hexdigest()
 SIGNED_URL = (

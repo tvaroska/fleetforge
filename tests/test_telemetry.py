@@ -21,6 +21,7 @@ Comments are stripped before any grep (`_code`), the idiom of the other agent tr
 
 import asyncio
 import datetime as dt
+import itertools
 import json
 import re
 from pathlib import Path
@@ -439,7 +440,7 @@ async def test_samples_taken_asleep_arrive_on_the_next_wake_with_their_spacing()
     values = [sample["value"] for sample in samples]
     assert values == list(range(int(values[0]), int(values[0]) + len(values)))
     ages = [sample["age_ms"] for sample in samples]
-    gaps = [older - newer for older, newer in zip(ages, ages[1:], strict=False)]
+    gaps = [older - newer for older, newer in itertools.pairwise(ages)]
     assert all(20 <= gap <= 80 for gap in gaps), gaps
     calls = second.calls
     assert calls.index(f"publish {up_topic(device_id, ANNOUNCE)}") < calls.index(

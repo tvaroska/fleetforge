@@ -1,4 +1,3 @@
-# ruff: noqa: S310, S603, S607
 """Phase 2f QEMU safe-window step runner (`phase_apply_waits`) for `lib_quickstart.py`.
 
 Stdlib-only: never imports `fleetforge`.

@@ -41,7 +41,7 @@ _ARGON2_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="argon2"
 
 # Burned when a lookup finds no row, so "unknown id" and "wrong secret" cost the
 # same. Computed once at import — it is a hash of a constant, not a credential.
-DUMMY_HASH = ARGON2.hash("dummy")  # noqa: S106 - not a credential; a fixed timing-equaliser input
+DUMMY_HASH = ARGON2.hash("dummy")
 _DUMMY_SECRET = "dummy"  # noqa: S105 - see above
 
 
