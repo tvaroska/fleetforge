@@ -4,16 +4,18 @@ Specs: [prd.md](../spec/prd.md) · [architecture.md](../design/architecture.md) 
 
 ## Where we are
 
-`V1` (`R0`–`R6`), `V2` (`R7`–`R11`), `V3` (server + C decoder), and `v0.9.3`–`v0.9.5` (`60` shipped audit/security, full-stack CI/Playwright E2E, monolith/contract/hygiene, and staged production release items archived in [roadmap-history.md](archive/roadmap-history.md)) are live in production (`v0.9.5` on `bingo.tvaroska.sk`). **Milestone 1 (`v0.9.5` hardware sign-off)** tracks the remaining physical ESP32 NimBLE board verification (`D-8-hw`); **Milestones 2–4 (`v0.10.0`–`v1.0.0`)** hold the 14 net-new feature items.
+`V1` (`R0`–`R6`), `V2` (`R7`–`R11`), `V3` (server + C decoder), and `v0.9.3`–`v0.9.5` (`60` shipped audit/security, full-stack CI/Playwright E2E, monolith/contract/hygiene, and staged production release items archived in [roadmap-history.md](archive/roadmap-history.md)) are live in production (`v0.9.5` on `bingo.tvaroska.sk`). **Milestone 1 (`v0.9.5` hardware sign-off)** tracks the remaining physical ESP32 NimBLE board verification (`D-8-hw`); **Milestone 2 (`v0.10.0`)** unblocks concurrent TLS via Firmware DRAM & Heap Hardening (`4` items); **Milestones 3–4 (`v0.11.0`–`v0.12.0`)** deliver the opt-in HTTP Agent UI (`MicroSurface v1`) plane, ESP32 adapters, and live agent connectors (`9` items); **Milestones 5–6 (`v0.13.0`–`v1.0.0`)** complete provisioning security, Prometheus/MCP/Linux (`7` items), and Beyond V3 swarm/radio adapters (`3` items).
 
 ## Milestones at a glance
 
 | # | Milestone | Done when | Target |
 | :--- | :--- | :--- | :--- |
 | 1 | **v0.9.5** Hardware NimBLE & Production Release Sign-Off | Physical ESP32 NimBLE check (`D-8-hw`) passes on target silicon (`v0.9.5` Cloud Build, `--from-prod-backup` staging, and GKE promotion shipped in `R-095`). | `v0.9.5` (1 item) |
-| 2 | **v0.10.0** Firmware Heap Hardening & Provisioning Security | Agent ships dynamic mbedTLS freeing, DRAM fragmentation metrics, static tasks, QEMU heap poisoning, Secure Boot v2, SoftAP, mTLS, and local TLS. | `v0.10.0` (8 items) |
-| 3 | **v0.11.0** Operator MCP, Prometheus Observability & Linux Agent | Prometheus/Grafana metrics, scoped MCP `2026-07-28` rollout tasks with `MRTR` confirm, and a Linux A/B OTA agent pass E2E verification. | `v0.11.0` (3 items) |
-| 4 | **v1.0.0** Beyond V3 — On-Device Delta Swarm, Thread Mesh & Non-IP Radios | On-device `ffdelta-v1` apply + MQTT/ACL edge-relay daemon, OpenThread `802.15.4` mesh (`ESP32-C6`/`H2`), and BLE/Zigbee/LoRa proxies pass E2E. | `v1.0.0` (3 items) |
+| 2 | **v0.10.0** Firmware DRAM & Heap Hardening | Agent ships dynamic mbedTLS freeing, DRAM fragmentation metrics, static FreeRTOS tasks, and QEMU heap poisoning. | `v0.10.0` (4 items) |
+| 3 | **v0.11.0** Opt-In HTTP Surface Plane & `micro_surface` Core | Feature-flagged HTTP `MicroSurface v1` router, split auth (`ffa_` `ui:write` vs device/kiosk), A2UI `v0.8`/`v1.0` translator, HTML/SVG kiosk, and host C11 client pass tests with zero MQTT changes. | `v0.11.0` (4 items) |
+| 4 | **v0.12.0** ESP32 Display Adapters, Agent UI Connectors & Sleepy Soak | LVGL 9 e-ink (`ab-4m-v1`) + `lv_chart` LCD adapters (`F-1`–`F-3` gated), bench coulomb report, ADK/Hermes/OpenClaw adapters, and 24h sleepy/rollback E2E pass. | `v0.12.0` (5 items) |
+| 5 | **v0.13.0** Provisioning Security, Prometheus, Operator MCP & Linux | Secure Boot v2, SoftAP, mTLS, local TLS (`fleetforge tls init`), Prometheus/Grafana, scoped MCP `2026-07-28` (`MRTR`), and Linux A/B OTA agent pass E2E. | `v0.13.0` (7 items) |
+| 6 | **v1.0.0** Beyond V3 — On-Device Delta Swarm, Thread Mesh & Non-IP Radios | On-device `ffdelta-v1` apply + MQTT/ACL edge-relay daemon, OpenThread `802.15.4` mesh (`ESP32-C6`/`H2`), and BLE/Zigbee/LoRa proxies pass E2E. | `v1.0.0` (3 items) |
 
 ## Milestone 1 — v0.9.5: Hardware NimBLE & Production Release Sign-Off
 
@@ -21,28 +23,47 @@ Closes the remaining physical-board gate for `v0.9.5` (`R-095` staged release an
 
 - [ ] **D-8-hw (P1) · Physical ESP32 target-board NimBLE verification** — Flash `agent/` (`0.7.0`) onto an ESP32 target board and verify `ff_net_wifi_improv_authorize()`, encrypted GATT writes (`BLE_GATT_CHR_F_WRITE_ENC` + `desc.sec_state.encrypted`), `3` opens/boot + `600s` cooldown, and `ff_cfg` priority over NVS on real NimBLE silicon (`ff_net_wifi.c`, `ff_net_wifi_improv.c`; host-`gcc` check `pytest -q tests/test_agent_verify.py -k improv` passes `1 passed` today).
 
-## Milestone 2 — v0.10.0: Firmware Heap Hardening & Provisioning Security
+## Milestone 2 — v0.10.0: Firmware DRAM & Heap Hardening
 
-Hardens ESP32 DRAM resilience and expands hardware security and zero-DNS self-hosted onboarding without altering `ab-4m-v1` flash-time immutables on existing boards.
+Hardens ESP32 DRAM resilience (`F-1`–`F-3` directly unblock concurrent `mqtts://` + HTTPS `MicroSurface` polling) without altering `ab-4m-v1` flash-time immutables on existing boards.
 
 - [ ] **F-1 · Reference agent dynamic mbedTLS buffer freeing** — Port `CONFIG_MBEDTLS_DYNAMIC_BUFFER=y`, `CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y`, and `CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT=y` from `templates/esp-idf/sdkconfig.defaults` into `agent/sdkconfig.defaults` (`test_ci_cd.py` guard). Verify: `git grep -c "CONFIG_MBEDTLS_DYNAMIC_" -- agent/sdkconfig.defaults` returns `3` (`0` today).
 - [ ] **F-2 · End-to-end DRAM fragmentation telemetry (`largest_free_block`)** — Report `largest_free_block` (`heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)`) alongside `min_free_heap` in `ff_identity.c` (`up/hb`), gate it in `ingest/handlers.py` & `deploy_policy_gates.py`, and surface warnings in `frontend/src/DeviceInspector.tsx`. Verify: `test_device_health.py` & `test_deploy_policy.py` pass on PG17 (`0` skips).
 - [ ] **F-3 · Steady-state `cJSON` churn reduction & static FreeRTOS task allocation** — Cut heartbeat/telemetry heap churn and migrate tasks in `ff_mqtt.c` (`ff_hb`), `ff_log.c`, `ff_ota.c`, and `ff_sec.c` to explicit `heap_caps` stacks + `xTaskCreateStatic`. Verify: `git grep -c "xTaskCreateStatic(" -- agent/components/fleetforge/src/ff_log.c agent/components/fleetforge/src/ff_ota.c agent/components/fleetforge/src/ff_sec.c` returns `1` per file (`0` today).
 - [ ] **F-4 · Heap poisoning & stack-canary gates in debug/QEMU simulation** — Enable `CONFIG_HEAP_POISONING_COMPREHENSIVE=y` and stack canaries in debug/QEMU profiles (`agent/`, `simulation.py`) so `R9` boots fail on heap/stack corruption. Verify: `tests/test_simulation_gate.py` catches a seeded corruption vector.
+
+## Milestone 3 — v0.11.0: Opt-In HTTP Surface Plane & `micro_surface` Core
+
+Adds a feature-flagged (`FF_SURFACES_ENABLED=false` by default) HTTP-only UI module inside `fleetforge-api` sharing Fleetforge PostgreSQL and auth without altering `spec/device-protocol.md` (`proto: 1` MQTT) or `deploy_events`, paired with the host-verified C11 device client.
+
+- [ ] **UI-1 · Feature-flagged `MicroSurface v1` store, Alembic schema & auth split** — Add `device_surfaces`, `surface_actions`, and `surface_idem` migrations behind a `SurfaceStore` Port (`surfaces.py`, `api/routers/surfaces.py`) using project-scoped `ffa_...` (`ui:write`) publisher tokens vs `authenticate_device_basic` device auth (`router_helpers.py`), visual-content `ETag` hashing (no `gen` bump on identical `PUT`), `seen_idem` deduplication before `gen` (`409` guard), `ui_readonly` enforcement (`403`), and verb/target allowlists (`refresh`, `done`, `snooze`, `ack`, `view`). Verify: `tests/test_surfaces_api.py` passes on PG17 (`0` skips, `absent` today).
+- [ ] **UI-2 · Pure A2UI `v0.8`/`v1.0` translator & same-origin Ops Kiosk view** — Implement stateless normalization (`a2ui_micro.py`) for `v0.8` (`beginRendering`, `dataModelUpdate`, `surfaceUpdate`) and `v1.0` (`createSurface`, `updateDataModel`, `updateComponents` incl. `MetricTile`, `Sparkline`, `CheckBox`, `Button`) plus ASCII diacritic folding (`FoldASCII`), and serve HTML-escaped inline-SVG `/v1/devices/{id}/surface/view` behind `ff_session` `SameSite=Strict` cookies and `read` RBAC. Verify: `tests/test_a2ui_translate.py` & `tests/test_surfaces_api.py` pass (`absent` today).
+- [ ] **UI-3 · API memory budget & disabled-default isolation guard** — Enforce `MaxBytes` caps (`64 KiB` PUT / `16 KiB` action), raise `fleetforge-api` pod memory limit above `256 MiB` when `FF_SURFACES_ENABLED=true`, and verify `FF_SURFACES_ENABLED=false` exposes zero `/surface*` routes or schema requirements to core OTA users. Verify: `tests/test_api_health.py` & `tests/test_surfaces_api.py` pass (`absent` today).
+- [ ] **UI-4 · Opt-in C11 `fleetforge_ui` `MicroSurface` parser & HTTPS `ETag` client** — Add standalone sibling component (`agent/components/fleetforge_ui/`, zero impact on stock agent/drone images) implementing bounded zero-alloc RFC 8259 parsing, `\u0000`–`\u001F` escape rejection, decimal/scientific `spark[]` parsing, UUID truncation fail-closed, field-by-field `ms_surface_visual_equal()` (ignoring compiler padding/`gen`/`etag`/`refresh_s`), and `If-None-Match` (`304`) + idempotent `POST` retries. Verify: host-`gcc` ASan/UBSan test suite `tests/test_agent_ui_c11.py` passes (`absent` today).
+
+## Milestone 4 — v0.12.0: ESP32 Display Adapters, Agent UI Connectors & Sleepy Soak
+
+Closes the ESP32 Xtensa firmware, battery coulomb, and live-publisher gaps (`v0.10.0` `F-1`–`F-3` prerequisite for concurrent TLS), proving all three agent UI workloads under rollback-safe E2E gates.
+
+- [ ] **UI-5 · LVGL 9 e-ink (`ab-4m-v1`) + conditional LCD (`lv_chart`) adapters & Xtensa gate** — Implement `SSD1677` `I1` monochrome rendering + `lv_group` rotary bindings (`#ifndef CONFIG_MS_TARGET_LCD`), `RTC_DATA_ATTR` `etag` check *before* `epd_init()` (`ALDO3` stays OFF on `304`), `ff_set_power_class(FF_POWER_SLEEPY, FIXED_WAKE_S)` lock right after `fleetforge_start()`, and `CONFIG_MS_TARGET_LCD` (`lv_chart`) for `8 MB` PSRAM touch LCDs. Verify: ESP-IDF v5.5.5 container build confirms `ab-4m-v1` `ota_0` headroom `>=200 KB` and concurrent `mqtts://` + HTTPS socket fit (`absent` today).
+- [ ] **UI-6 · Bench coulomb profiling & Gen-2 `>=8 MB` Flash offline profile** — Measure `fleetforge_start()` + `304` timer wake vs `ext1` `2.75 s` full-refresh mAh draw on `ESP32-S3` e-ink hardware to lock sleepy schedules (`2–4h` daytime / quiet hours), and add opt-in `littlefs` offline snapshot cache + Latin-Extended Montserrat font profile for `>=8 MB` Flash boards. Verify: bench power measurement note + `idf.py size` report archived in `docs/` (`absent` today).
+- [ ] **UI-7 · `ReadOnly` Ops metrics collector & ADK incident card bridge** — Poll telemetry metrics (`0` LLM tokens) + Fleetforge device health/telemetry KPIs into `ui_readonly=true` Ops boards (`/v1/devices/{id}/surface/view` kiosk & `CONFIG_MS_TARGET_LCD`), invoking ADK only on alert transitions (`OPENED`) for an explanation card while guaranteeing `403` on any device action `POST`. Verify: E2E test pushes alert transitions and asserts `403` action denial (`absent` today).
+- [ ] **UI-8 · Outbound Hermes & OpenClaw `v0.8` JSONL publisher adapters** — Ship standalone reference adapters (`examples/agent_ui/`) using outbound-only `HTTPS PUT` with project-pinned `ui:write` `ffa_...` tokens (zero inbound cluster ingress / zero agent-side WSS backchannels) plus `/surface/inbox` idempotent drain & `ack`. Verify: integration test replays retry-across-`gen` (`200 OK`) and `v0.8` `beginRendering`+`dataModelUpdate` flows (`absent` today).
+- [ ] **UI-9 · UI fault isolation & 24h sleepy/rollback E2E acceptance gate** — Prove UI payload errors, `"STALE"` offline hold, and UI render faults never block `PENDING_VERIFY` auto-rollback (`ff_set_selftest`), and record a 24h sleepy wake log on target silicon. Verify: QEMU self-test fault injection + 24h sleepy hardware soak log pass cleanly (`absent` today).
+
+## Milestone 5 — v0.13.0: Provisioning Security, Prometheus, Operator MCP & Linux
+
+Expands hardware provisioning security, zero-DNS onboarding, Prometheus/Grafana observability, operator MCP tasks, and Linux SBCs behind User-Facing and Device-Facing **Ports, Adapters and Contracts**.
+
 - [ ] **S-1 · Opt-in Hardware Secure Boot v2 profile for new ESP32 enrollments** — Add Secure Boot v2 signing recipes and Web Serial eFuse safeguards (`agent/`, `templates/esp-idf/`, `frontend/src/esptoolFlasher.ts`, `docs/runbooks/agent-build.md`) scoped to newly flashed boards. Verify: `test_agent_verify.py` & `frontend/src/flash.test.tsx` pass.
 - [ ] **S-2 · Authorize-gated SoftAP fallback Wi-Fi provisioning adapter** — Add `ff_net_softap.c` behind `ff_net_adapter.h` for browsers without Web Bluetooth Improv, keeping physical authorization, boot-open caps, and `ff_cfg` precedence over NVS. Verify: host-`gcc` tests in `tests/test_agent_verify.py` pass.
 - [ ] **S-3 · Optional per-device mTLS across Mosquitto & HTTPS artifact downloads** — Support X.509 client-certificate enrollment, rotation, and revocation across `broker/`, `api/routers/enroll.py`, `frontend/nginx.conf`, and `ff_mqtt.c` / `ff_ota.c`. Verify: TLS client-cert tests in `test_api_devices.py` & `test_api_artifact_download.py` pass.
 - [ ] **S-4 · DNS-free local-CA TLS onboarding (`fleetforge tls init`)** — Add local root-CA + SAN leaf generation in `cli_commands.py` (`docker/`, `docs/runbooks/dev-stack.md`) and bake the trust anchor into enrollment `ff_cfg` blobs for LAN self-hosting. Verify: `test_cli.py` & `scripts/selftest_window_e2e.py` pass over a local-CA endpoint.
-
-## Milestone 3 — v0.11.0: Operator MCP, Prometheus Observability & Linux Agent
-
-Extends User-Facing and Device-Facing **Ports, Adapters and Contracts** to Prometheus/Grafana observability, operator MCP workflows, and Linux SBCs.
-
 - [ ] **P-1 · Prometheus `/metrics` endpoints & Grafana dashboard bundle** — Expose authenticated Prometheus metrics on `api` and `ingestor` (`api/`, `ingestor/main.py`) covering wave latency, confirm/rollback counters, broker lag, and `[a-z][a-z0-9_]{0,30}` device telemetry, with Grafana JSON in `docker/observability/`. Verify: `tests/test_device_health.py` verifies exposition format and label hygiene.
 - [ ] **P-2 · MCP `2026-07-28` operator adapter (`SEP-2663` Tasks & `MRTR` confirmation)** — Add `mcp/` exposing read-only status/KPI/crash-ring resources, `SEP-2663` async Tasks for cohort rollouts, and mandatory `MRTR` confirmation tokens before production mutations under scoped `ffa_...` RBAC. Verify: `tests/test_mcp_adapter.py` & `tests/test_isolation_guard.py` pass (`absent` today).
 - [ ] **P-3 · Raspberry Pi / Linux A/B OTA agent adapter** — Build `linux_agent/` implementing `announce`, `stage`, `apply`, `ff_set_selftest` confirm, slot auto-rollback, ECDSA P-256 verification, and HTTP `Range` resume with zero server core changes. Verify: stage -> confirm and rollback tests in `tests/test_linux_agent.py` pass (`absent` today).
 
-## Milestone 4 — v1.0.0: Beyond V3 — On-Device Delta Swarm, Thread Mesh & Non-IP Radios
+## Milestone 6 — v1.0.0: Beyond V3 — On-Device Delta Swarm, Thread Mesh & Non-IP Radios
 
 Completes device-side `V3` swarm OTA and answers the 100+ node low-power scale question across IPv6 Thread meshes and gateway-mediated non-IP radios.
 
