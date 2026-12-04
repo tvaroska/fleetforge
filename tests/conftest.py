@@ -21,7 +21,7 @@ import logging
 import os
 from collections.abc import AsyncIterator, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import httpx
 import pytest
@@ -92,6 +92,40 @@ def database_url_for(db_name: str) -> str:
 
 def _is_ci_env() -> bool:
     return os.environ.get("CI", "").strip().lower() not in ("", "0", "false")
+
+
+_DB_PREFLIGHT_ABORT_PREFIXES = (
+    "Cannot reach PostgreSQL at ",
+    "FF_ALLOW_DB_SKIP=1 is forbidden when CI is set;",
+)
+
+
+def _extract_db_preflight_abort(report: pytest.TestReport) -> str | None:
+    if report.when != "setup" or not report.failed:
+        return None
+    for line in report.longreprtext.splitlines():
+        for prefix in _DB_PREFLIGHT_ABORT_PREFIXES:
+            idx = line.find(prefix)
+            if idx != -1:
+                return line[idx:].strip()
+    return None
+
+
+@pytest.hookimpl
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    """Abort an xdist controller cleanly once when a worker hits unreachable Postgres."""
+    if getattr(report, "node", None) is None:
+        return
+    abort_msg = _extract_db_preflight_abort(report)
+    if abort_msg is not None:
+        pytest.exit(abort_msg, returncode=1)
+
+
+def _abort_unreachable_db(config: pytest.Config, msg: str) -> NoReturn:
+    """Fail setup on xdist workers instead of calling `pytest.exit` mid-item (`crashitem`)."""
+    if hasattr(config, "workerinput"):
+        pytest.fail(msg, pytrace=False)
+    pytest.exit(msg, returncode=1)
 
 
 TERMINATE_SQL = text(
@@ -165,7 +199,7 @@ async def run_alembic_check(db_url: str) -> None:
 
 
 @pytest.fixture(scope="session")
-async def engine() -> AsyncIterator[AsyncEngine]:
+async def engine(request: pytest.FixtureRequest) -> AsyncIterator[AsyncEngine]:
     """Session-scoped engine bound to a freshly migrated `fleetforge_test` (or worker DB)."""
     db_name = worker_db_name()
     test_url = database_url_for(db_name)
@@ -184,12 +218,12 @@ async def engine() -> AsyncIterator[AsyncEngine]:
         )
         if os.environ.get("FF_ALLOW_DB_SKIP") == "1":
             if _is_ci_env():
-                pytest.exit(
+                _abort_unreachable_db(
+                    request.config,
                     f"FF_ALLOW_DB_SKIP=1 is forbidden when CI is set; {msg}",
-                    returncode=1,
                 )
             pytest.skip(msg)
-        pytest.exit(msg, returncode=1)
+        _abort_unreachable_db(request.config, msg)
 
     await run_alembic(test_url)
 

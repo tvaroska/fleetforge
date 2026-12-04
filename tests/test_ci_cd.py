@@ -255,9 +255,39 @@ def test_gate_fails_when_database_tests_cannot_run() -> None:
     base_env = dict(os.environ)
     base_env.pop("FF_ALLOW_DB_SKIP", None)
     base_env.pop("CI", None)
+    base_env.pop("PYTEST_XDIST_WORKER", None)
+    base_env.pop("PYTEST_XDIST_TESTRUNUID", None)
     base_env["TEST_DATABASE_URL"] = "postgresql+asyncpg://unused:unused@127.0.0.1:1/fleetforge_test"
 
-    proc_no_db = subprocess.run(
+    for extra_args in ([], ["-n", "2"]):
+        proc_no_db = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-rs",
+                "-p",
+                "no:cacheprovider",
+                *extra_args,
+                "tests/test_schema.py",
+            ],
+            cwd=repo_root,
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        combined_no_db = proc_no_db.stdout + proc_no_db.stderr
+        assert proc_no_db.returncode == 1, combined_no_db
+        assert "INTERNALERROR" not in combined_no_db, combined_no_db
+        assert "Cannot reach PostgreSQL" in combined_no_db, combined_no_db
+        assert "TEST_DATABASE_URL" in combined_no_db, combined_no_db
+        assert "btvaroska" in combined_no_db, combined_no_db
+
+    ci_env = {**base_env, "CI": "1", "FF_ALLOW_DB_SKIP": "1"}
+    proc_xdist_ci = subprocess.run(
         [
             sys.executable,
             "-m",
@@ -266,22 +296,21 @@ def test_gate_fails_when_database_tests_cannot_run() -> None:
             "-rs",
             "-p",
             "no:cacheprovider",
+            "-n",
+            "2",
             "tests/test_schema.py",
         ],
         cwd=repo_root,
-        env=base_env,
+        env=ci_env,
         capture_output=True,
         text=True,
         timeout=30,
         check=False,
     )
-    combined_no_db = proc_no_db.stdout + proc_no_db.stderr
-    assert proc_no_db.returncode == 1, combined_no_db
-    assert "Cannot reach PostgreSQL" in combined_no_db
-    assert "TEST_DATABASE_URL" in combined_no_db
-    assert "btvaroska" in combined_no_db
-
-    ci_env = {**base_env, "CI": "1", "FF_ALLOW_DB_SKIP": "1"}
+    combined_xdist_ci = proc_xdist_ci.stdout + proc_xdist_ci.stderr
+    assert proc_xdist_ci.returncode == 1, combined_xdist_ci
+    assert "INTERNALERROR" not in combined_xdist_ci, combined_xdist_ci
+    assert "FF_ALLOW_DB_SKIP=1 is forbidden when CI is set" in combined_xdist_ci, combined_xdist_ci
     proc_ci_skip = subprocess.run(  # noqa: S603
         ["bash", str(gate_script)],  # noqa: S607
         cwd=repo_root,
