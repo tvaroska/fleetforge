@@ -39,6 +39,7 @@ from fleetforge.signing import DEFAULT_PUBLIC_KEY_RING, generate_keypair, sign_d
 from fleetforge.sim_worker import run_once
 from fleetforge.simulation import (
     APP_SLOT_OFFSET,
+    DEBUG_HEAP_SDKCONFIG_FLAGS,
     EspressifQemuSimRunner,
     SimResult,
     SimStatus,
@@ -355,6 +356,101 @@ async def test_espressif_qemu_manifest_path_schema_and_efuse_command_parity(
         SimStatus.PASSED,
         "QEMU booted cleanly and confirmed R5 self-test (ff_cfg v1 loaded)",
     )
+
+
+async def test_debug_heap_poisoning_and_stack_canary_gate_catches_seeded_corruption(
+    tmp_path: Path,
+) -> None:
+    """M2 F-4: debug/QEMU profile enables comprehensive heap poisoning + stack canaries,
+    and `R9` QEMU runs fail closed when a seeded heap or stack corruption vector fires."""
+    repo_root = Path(__file__).resolve().parents[1]
+    debug_cfg = {
+        line.strip()
+        for line in (repo_root / "agent" / "sdkconfig.debug")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    for flag in DEBUG_HEAP_SDKCONFIG_FLAGS:
+        assert flag in debug_cfg, f"missing {flag} in agent/sdkconfig.debug"
+
+    dockerfile = (repo_root / "agent" / "Dockerfile").read_text(encoding="utf-8")
+    assert "\nARG FF_DEBUG_CHECKS=0\n" in dockerfile
+    assert "sdkconfig.debug" in dockerfile
+    assert "-DFF_DEBUG_CHECKS=${FF_DEBUG_CHECKS}" in dockerfile
+
+    justfile = (repo_root / "justfile").read_text(encoding="utf-8")
+    for line in justfile.splitlines():
+        if not line.lstrip().startswith("#"):
+            assert "FF_DEBUG_CHECKS" not in line, line
+
+    vectors: list[tuple[bytes, str, str]] = [
+        (
+            b"FF_SEED_HEAP_POISON_TAIL",
+            "CORRUPT HEAP: Bad tail at 0x3ffb2410. Expected 0xbaad5678 got 0xdeadbeef",
+            "CORRUPT HEAP:",
+        ),
+        (
+            b"FF_SEED_HEAP_POISON_ASSERT",
+            "assert failed: multi_heap_internal_poison_check multi_heap_poisoning.c:254",
+            "multi_heap_internal_poison",
+        ),
+        (
+            b"FF_SEED_STACK_OVERFLOW",
+            "***ERROR*** A stack overflow in task ff_hb has been detected.",
+            "ERROR*** A stack overflow in task",
+        ),
+        (
+            b"FF_SEED_STACK_CANARY",
+            "Stack canary watchpoint triggered (ff_ota)",
+            "Stack canary watchpoint triggered",
+        ),
+        (
+            b"FF_SEED_STACK_SMASH",
+            "stack smashing protect failure!",
+            "stack smashing protect failure",
+        ),
+    ]
+
+    fake_qemu = tmp_path / "fake-qemu-corrupt"
+    fake_qemu.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys, time\n"
+        "drive_arg = [a for a in sys.argv if a.startswith('file=')][0]\n"
+        "flash_path = drive_arg.split(',')[0].split('=', 1)[1]\n"
+        "data = open(flash_path, 'rb').read()\n"
+        f"slot = data[{APP_SLOT_OFFSET}:{APP_SLOT_OFFSET} + 512]\n"
+        "print('I (300) ff_cfg: ff_cfg v1 loaded', flush=True)\n"
+        "table = [\n"
+        "    (b'FF_SEED_HEAP_POISON_TAIL', 'CORRUPT HEAP: Bad tail at 0x3ffb2410. Expected 0xbaad5678 got 0xdeadbeef'),\n"
+        "    (b'FF_SEED_HEAP_POISON_ASSERT', 'assert failed: multi_heap_internal_poison_check multi_heap_poisoning.c:254'),\n"
+        "    (b'FF_SEED_STACK_OVERFLOW', '***ERROR*** A stack overflow in task ff_hb has been detected.'),\n"
+        "    (b'FF_SEED_STACK_CANARY', 'Stack canary watchpoint triggered (ff_ota)'),\n"
+        "    (b'FF_SEED_STACK_SMASH', 'stack smashing protect failure!'),\n"
+        "]\n"
+        "for needle, msg in table:\n"
+        "    if needle in slot:\n"
+        "        time.sleep(0.05)\n"
+        "        print(msg, flush=True)\n"
+        "        break\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_qemu, stat.S_IRWXU)
+    runner = EspressifQemuSimRunner(timeout_s=5.0, qemu_bin_override=str(fake_qemu))
+
+    for tag, serial_line, expected_marker in vectors:
+        seeded_img = b"\xe9\x00\x02\x20" + _VALID_MARKER + tag + b"\x00" * 64
+        verdict = parse_qemu_serial_verdict(f"I (300) ff_cfg: ff_cfg v1 loaded\n{serial_line}\n")
+        assert verdict is not None and verdict[0] == SimStatus.FAILED
+        assert expected_marker in verdict[1]
+
+        res = await runner.simulate(
+            sha256=hashlib.sha256(seeded_img).hexdigest(),
+            target="esp32s3",
+            image=seeded_img,
+        )
+        assert res.status == SimStatus.FAILED, (tag, res)
+        assert expected_marker in res.detail
 
 
 async def test_real_qemu_boots_the_agent_bundle() -> None:

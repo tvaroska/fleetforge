@@ -58,6 +58,13 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 # clock still arrives late while the enroll ladder backs off.
 CONFIG_MBEDTLS_HAVE_TIME_DATE=y
 
+# Free mbedTLS I/O buffers, handshake config data, and parsed CA certs when idle so
+# concurrent HTTPS/MQTTS connections keep ~30-45 KiB of contiguous internal DRAM available
+# for OTA transfers and heap stability (M2 F-1, parity with templates/esp-idf/sdkconfig.defaults).
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y
+CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT=y
+
 # ── Added by S0-fw-3 (boards that brown out during RF calibration) ──────────────────
 # When the previous reset was a brownout, bring the PHY up at its lowest TX power for
 # this boot. IDF defaults this OFF.

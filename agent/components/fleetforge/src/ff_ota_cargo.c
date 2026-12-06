@@ -237,6 +237,7 @@ esp_err_t ff_ota_dock_stage(const ff_ota_cmd_t *cmd, const uint8_t *data, size_t
     portENTER_CRITICAL(&s_cancel_lock);
     busy = s_running;
     if (!busy) {
+        s_dock_staging = true;
         s_running = true;
     }
     portEXIT_CRITICAL(&s_cancel_lock);
@@ -330,6 +331,7 @@ esp_err_t ff_ota_dock_stage(const ff_ota_cmd_t *cmd, const uint8_t *data, size_t
     ff_mqtt_publish_status(cmd->cmd_id, FF_STATUS_STAGED, 100, NULL);
 done:
     portENTER_CRITICAL(&s_cancel_lock);
+    s_dock_staging = false;
     s_running = false;
     portEXIT_CRITICAL(&s_cancel_lock);
     return rc;

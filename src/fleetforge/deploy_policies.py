@@ -3,7 +3,7 @@
 Maps Git branch or tag-glob provenance (`match_mode`, `match_ref`) to an ordered list of
 `device_groups.id` cohort rings (for example `[canary, staging, prod]`) and gates every
 wave and ring-to-ring promotion on persisted halt memory, ring validity, rollback/fault
-absence, known `free_heap`, optional simulation pass, and first-completeness soak timing.
+absence, known `free_heap` / `largest_free_block`, optional simulation pass, and first-completeness soak timing.
 """
 
 from __future__ import annotations
@@ -212,6 +212,7 @@ async def _scan_ring_halts(
             snapshots=snapshots,
             version=version,
             min_free_heap_bytes=policy.min_free_heap_bytes,
+            min_largest_free_block_bytes=policy.min_largest_free_block_bytes,
             historical_halts=historical_halts,
             artifact_created_at=artifact_created_at,
             resumed_at=resumed_at,
@@ -303,11 +304,12 @@ async def _advance_rings(
         in_flight_devs = [
             d for d in r_devs if _device_in_flight_version(snapshots.get(d.device_id), version)
         ]
-        unknown_heap_devs = (
-            [d for d in confirmed_devs if d.free_heap is None]
-            if policy.min_free_heap_bytes is not None
-            else []
-        )
+        unknown_heap_devs = [
+            d
+            for d in confirmed_devs
+            if (policy.min_free_heap_bytes is not None and d.free_heap is None)
+            or (policy.min_largest_free_block_bytes is not None and d.largest_free_block is None)
+        ]
 
         if len(confirmed_devs) < len(r_devs):
             staged_now: list[DeployAccepted] = []

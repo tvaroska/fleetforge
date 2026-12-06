@@ -52,7 +52,12 @@ def _app_bin(label: str) -> bytes:
 
 
 def _make_board(
-    device_id: str, group_id: Any, *, now: dt.datetime, free_heap: int = 140_000
+    device_id: str,
+    group_id: Any,
+    *,
+    now: dt.datetime,
+    free_heap: int = 140_000,
+    largest_free_block: int | None = 80_000,
 ) -> Device:
     return Device(
         device_id=device_id,
@@ -71,6 +76,7 @@ def _make_board(
         health_at=now,
         free_heap=free_heap,
         min_free_heap=free_heap,
+        largest_free_block=largest_free_block,
         boot_ok=True,
     )
 
@@ -611,6 +617,127 @@ class TestStagedCohortDeployPolicyEngine:
             ).json()
             assert ev_ok["status"] == "in_progress"
             assert [d["device_id"] for d in ev_ok["deployed"]] == ["a4cf12b3c003"]
+
+    async def test_fragmented_or_unknown_largest_free_block_blocks_and_halts_promotion(
+        self,
+        env: dict[str, Any],
+    ) -> None:
+        """M2 F-2: unknown `largest_free_block` holds in soak; fragmented block halts promotion."""
+        headers = {"Authorization": f"Bearer {env['token']}"}
+        publisher: FakeCommandPublisher = env["publisher"]
+        groups = env["groups"]
+
+        async with env["sessionmaker"]() as s:
+            dev = await s.get(Device, "a4cf12b3c001")
+            assert dev is not None
+            dev.largest_free_block = None
+            await s.commit()
+
+        async with client_for(env["app"], base_url="https://testserver") as client:
+            overflow = await client.post(
+                "/v1/projects/default/policies",
+                headers=headers,
+                json={
+                    "name": "overflow-guard",
+                    "match_mode": "tag",
+                    "match_ref": "frag-*",
+                    "ring_group_ids": [str(groups["canary"])],
+                    "min_largest_free_block_bytes": 1 << 63,
+                },
+            )
+            assert overflow.status_code == 422, overflow.text
+
+            pol = await client.post(
+                "/v1/projects/default/policies",
+                headers=headers,
+                json={
+                    "name": "dram-frag-guard",
+                    "match_mode": "tag",
+                    "match_ref": "frag-*",
+                    "ring_group_ids": [str(groups["canary"]), str(groups["prod"])],
+                    "min_free_heap_bytes": 100_000,
+                    "min_largest_free_block_bytes": 40_960,
+                    "min_soak_s": 0,
+                },
+            )
+            assert pol.status_code == 201, pol.text
+            assert pol.json()["min_largest_free_block_bytes"] == 40_960
+            policy_id = pol.json()["id"]
+
+            img = _app_bin("v1.6.5-frag")
+            up = await client.post(
+                "/v1/artifact",
+                params={
+                    "target": "esp32s3",
+                    "version": "1.6.5",
+                    "partition_layout": "ab-4m-v1",
+                    "tag": "frag-1",
+                },
+                content=img,
+                headers={
+                    **headers,
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(len(img)),
+                },
+            )
+            assert up.status_code == 201, up.text
+            canary_cmd_id = publisher.published[0][1]["id"]
+
+            async with env["sessionmaker"]() as s:
+                await handle_up_message(
+                    s,
+                    topic="ff/v1/d/a4cf12b3c001/up/status",
+                    payload=json.dumps({"cmd_id": canary_cmd_id, "state": "confirmed"}).encode(),
+                    retained=False,
+                    received_at=now_utc(),
+                    tolerance=2.5,
+                )
+                await s.commit()
+
+            publisher.published.clear()
+            soak_ev = (
+                await client.post(
+                    f"/v1/projects/default/policies/{policy_id}/evaluate",
+                    headers=headers,
+                    json={"version": "1.6.5"},
+                )
+            ).json()
+            assert soak_ev["status"] == "soaking"
+            assert soak_ev["deployed"] == []
+            assert publisher.published == []
+
+            async with env["sessionmaker"]() as s:
+                await handle_up_message(
+                    s,
+                    topic="ff/v1/d/a4cf12b3c001/up/hb",
+                    payload=json.dumps(
+                        {
+                            "fw_version": "1.6.5",
+                            "uptime_s": 90,
+                            "rssi": -58,
+                            "free_heap": 140_000,
+                            "min_free_heap": 120_000,
+                            "largest_free_block": 20_480,
+                            "boot_ok": True,
+                        }
+                    ).encode(),
+                    retained=False,
+                    received_at=now_utc(),
+                    tolerance=2.5,
+                )
+                await s.commit()
+
+            halt_ev = (
+                await client.post(
+                    f"/v1/projects/default/policies/{policy_id}/evaluate",
+                    headers=headers,
+                    json={"version": "1.6.5"},
+                )
+            ).json()
+            assert halt_ev["status"] == "halted"
+            assert "largest_free_block 20480 < 40960 bytes" in (halt_ev["halt_reason"] or "")
+            assert halt_ev["deployed"] == []
+            assert publisher.published == []
 
     async def test_empty_or_deleted_ring_halts_instead_of_promoting(
         self,
@@ -1258,6 +1385,21 @@ class TestDeployPolicyAndWaveOfflineUnits:
             min_free_heap_bytes=100_000,
         )
         assert r_heap is not None and "50000 < 100000" in r_heap
+
+        dev_frag = _make_board(
+            "a4cf12b3f004", None, now=now, free_heap=150_000, largest_free_block=24_576
+        )
+        dev_frag.fw_version = "2.0.0"
+        r_frag = await detect_ring_halt(
+            fake_session,
+            ring_idx=1,
+            ring_devices=[dev_frag],
+            snapshots={},
+            version="2.0.0",
+            min_free_heap_bytes=100_000,
+            min_largest_free_block_bytes=40_960,
+        )
+        assert r_frag is not None and "largest_free_block 24576 < 40960" in r_frag
 
     def test_select_rollout_wave_enforces_link_and_gateway_airtime_caps(self) -> None:
         """T-18 (`M5d`) & T-19: verifies LoRa/BLE/Zigbee=1, Thread/Cellular=2, and gateway=3 caps."""

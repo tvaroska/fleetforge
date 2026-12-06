@@ -353,6 +353,7 @@ def test_heartbeat_body_is_the_spec_body() -> None:
         "rssi",
         "free_heap",
         "min_free_heap",
+        "largest_free_block",
         "boot_ok",
     }
     assert body["uptime_s"] == 41

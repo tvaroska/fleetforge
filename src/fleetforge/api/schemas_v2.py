@@ -100,7 +100,8 @@ class DeployPolicyCreate(BaseModel):
     max_parallel: int = Field(default=5, ge=1, le=100)
     require_sim_passed: bool = False
     min_soak_s: int = Field(default=0, ge=0, le=86400)
-    min_free_heap_bytes: int | None = Field(default=None, ge=0)
+    min_free_heap_bytes: int | None = Field(default=None, ge=0, le=1 << 40)
+    min_largest_free_block_bytes: int | None = Field(default=None, ge=0, le=1 << 40)
     enabled: bool = True
 
 
@@ -116,7 +117,8 @@ class DeployPolicyUpdate(BaseModel):
     max_parallel: int | None = Field(default=None, ge=1, le=100)
     require_sim_passed: bool | None = None
     min_soak_s: int | None = Field(default=None, ge=0, le=86400)
-    min_free_heap_bytes: int | None = Field(default=None, ge=0)
+    min_free_heap_bytes: int | None = Field(default=None, ge=0, le=1 << 40)
+    min_largest_free_block_bytes: int | None = Field(default=None, ge=0, le=1 << 40)
     enabled: bool | None = None
 
 
@@ -133,6 +135,7 @@ class DeployPolicySummary(BaseModel):
     require_sim_passed: bool
     min_soak_s: int
     min_free_heap_bytes: int | None
+    min_largest_free_block_bytes: int | None
     enabled: bool
     created_at: dt.datetime
     updated_at: dt.datetime

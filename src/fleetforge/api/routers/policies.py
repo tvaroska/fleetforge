@@ -66,6 +66,7 @@ def _to_summary(row: DeployPolicy) -> DeployPolicySummary:
         require_sim_passed=row.require_sim_passed,
         min_soak_s=row.min_soak_s,
         min_free_heap_bytes=row.min_free_heap_bytes,
+        min_largest_free_block_bytes=row.min_largest_free_block_bytes,
         enabled=row.enabled,
         created_at=row.created_at,
         updated_at=row.updated_at,
@@ -172,6 +173,7 @@ async def create_policy(
             require_sim_passed=body.require_sim_passed,
             min_soak_s=body.min_soak_s,
             min_free_heap_bytes=body.min_free_heap_bytes,
+            min_largest_free_block_bytes=body.min_largest_free_block_bytes,
             enabled=body.enabled,
         )
         session.add(row)
@@ -243,6 +245,8 @@ async def update_policy(
             row.min_soak_s = body.min_soak_s
         if "min_free_heap_bytes" in fields_set:
             row.min_free_heap_bytes = body.min_free_heap_bytes
+        if "min_largest_free_block_bytes" in fields_set:
+            row.min_largest_free_block_bytes = body.min_largest_free_block_bytes
         if "enabled" in fields_set and body.enabled is not None:
             row.enabled = body.enabled
         row.updated_at = now_utc()

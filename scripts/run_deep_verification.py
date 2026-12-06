@@ -139,6 +139,16 @@ _SUP_T = ("tests/test_deploy_policy.py", "-k", "supersession_guard_blocks_downgr
 _SIG_T = ("tests/test_cli_provenance.py", "-k", "enforces_hmac_signature_and_expiry")
 _RBAC_T = ("tests/test_project_rollout.py", "-k", "canary_waves_halt_and_rbac_over_postgres")
 _RECON_T = ("tests/test_project_rollout.py", "-k", "reconcile_does_not_restage_a_superseded")
+_SIM_T = (
+    "tests/test_simulation_gate.py",
+    "-k",
+    "debug_heap_poisoning_and_stack_canary",
+)
+_BLK_SOAK_T = (
+    "tests/test_deploy_policy.py",
+    "-k",
+    "fragmented_or_unknown_largest_free_block",
+)
 _HOST_TGT = (
     "if host in _FORBIDDEN_HOSTNAMES or any(host.endswith(suf) for suf in _FORBIDDEN_SUFFIXES):"
 )
@@ -172,6 +182,28 @@ MUTANT_SPECS: tuple[MutantSpec, ...] = (
         "and dev.free_heap < min_free_heap_bytes",
         "and False",
         _GATE_T,
+    ),
+    MutantSpec(
+        "gate_largest_block",
+        "deploy_policy_gates.py",
+        "and dev.largest_free_block < min_largest_free_block_bytes",
+        "and False",
+        _GATE_T,
+    ),
+    MutantSpec(
+        "sim_corrupt_heap_marker",
+        "simulation.py",
+        '"CORRUPT HEAP:",',
+        '"__MUTATED_CORRUPT_HEAP__:",',
+        _SIM_T,
+    ),
+    MutantSpec(
+        "policy_unknown_largest_block",
+        "deploy_policies.py",
+        "or (policy.min_largest_free_block_bytes is not None and d.largest_free_block is None)",
+        "or False",
+        _BLK_SOAK_T,
+        True,
     ),
     MutantSpec("lora_airtime", "rollout_state.py", '"lora": 1,', '"lora": 99,', _AIR_T),
     MutantSpec(

@@ -159,6 +159,7 @@ class DeployPolicy(Base):
     )
     min_soak_s: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     min_free_heap_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    min_largest_free_block_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
     created_at: Mapped[dt.datetime] = mapped_column(
         TimestampTZ, nullable=False, server_default=text("now()")

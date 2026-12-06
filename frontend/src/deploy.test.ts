@@ -243,6 +243,7 @@ describe('devicePriorityScore & describeDevicePresence (P1-1, P2-2)', () => {
             rssi: -82,
             free_heap: 140000,
             min_free_heap: 110000,
+            largest_free_block: 81920,
             boot_ok: true,
           },
         }),

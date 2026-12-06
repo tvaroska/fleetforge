@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_https_ota.h"
 #include "esp_log.h"
@@ -76,6 +77,7 @@ _Static_assert(OTA_STALL_MS >= 2 * OTA_HTTP_TIMEOUT_MS,
 /* One update at a time, for the whole life of the process. Not a mutex: a second `stage`
  * must be REFUSED and reported, not queued behind the first — see ff_ota_start(). */
 volatile bool s_running;
+volatile bool s_dock_staging;
 
 /* The cmd_id of the update `s_running` is about (R2-fw-6), for ff_ota_is_handling().
  * Single writer: ff_ota_start(), immediately BEFORE `s_running = true`. Never cleared and
@@ -90,6 +92,11 @@ _Static_assert(sizeof(s_running_cmd_id) == FF_TXN_MAX_CMD_ID,
 portMUX_TYPE s_cancel_lock = portMUX_INITIALIZER_UNLOCKED;
 static volatile ff_ota_txn_t s_phase = FF_OTA_TXN_NONE;
 static bool s_cancel;
+
+static StaticTask_t s_ota_tcb;
+static StackType_t *s_ota_stack;
+static TaskHandle_t s_ota_task;
+static ff_ota_cmd_t s_ota_cmd;
 
 bool cancel_requested(void)
 {
@@ -231,8 +238,11 @@ const esp_partition_t *choose_target_slot(const ff_ota_cmd_t *cmd)
 
 static void ota_task(void *arg)
 {
-    ff_ota_cmd_t *cmd = (ff_ota_cmd_t *)arg;
-    char *resolved = NULL;
+    (void)arg;
+    for (;;) {
+        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        ff_ota_cmd_t *cmd = &s_ota_cmd;
+        char *resolved = NULL;
 
     ESP_LOGI(TAG, "update %s: staging version %s (%u bytes, sha256 %s)", cmd->cmd_id,
              cmd->version[0] != '\0' ? cmd->version : "?", (unsigned)cmd->size, cmd->sha256);
@@ -493,36 +503,35 @@ static void ota_task(void *arg)
     esp_restart(); /* does not return */
 
 done:
-    for (;;) {
-        bool cancel_staged_now;
-        portENTER_CRITICAL(&s_cancel_lock);
-        cancel_staged_now =
-            s_cancel && (s_phase == FF_OTA_TXN_STAGED || s_phase == FF_OTA_TXN_AWAITING);
-        s_cancel = false;
-        if (!cancel_staged_now) {
+        s_ota_http_client = NULL;
+        s_resume_range_hdr[0] = '\0';
+        free(resolved);
+        for (;;) {
+            bool cancel_staged_now;
+            portENTER_CRITICAL(&s_cancel_lock);
+            cancel_staged_now =
+                s_cancel && (s_phase == FF_OTA_TXN_STAGED || s_phase == FF_OTA_TXN_AWAITING);
+            s_cancel = false;
+            if (!cancel_staged_now) {
+                s_phase = FF_OTA_TXN_NONE;
+                s_running = false;
+            }
+            portEXIT_CRITICAL(&s_cancel_lock);
+            if (!cancel_staged_now) {
+                break;
+            }
+            if (cancel_staged(cmd->cmd_id)) {
+                report_cancelled(cmd);
+            } else {
+                ESP_LOGE(TAG, "update %s: the cancel cannot be carried out — the staged image "
+                              "still boots at the next reset",
+                         cmd->cmd_id);
+            }
+            portENTER_CRITICAL(&s_cancel_lock);
             s_phase = FF_OTA_TXN_NONE;
-            s_running = false;
+            portEXIT_CRITICAL(&s_cancel_lock);
         }
-        portEXIT_CRITICAL(&s_cancel_lock);
-        if (!cancel_staged_now) {
-            break;
-        }
-        if (cancel_staged(cmd->cmd_id)) {
-            report_cancelled(cmd);
-        } else {
-            ESP_LOGE(TAG, "update %s: the cancel cannot be carried out — the staged image "
-                          "still boots at the next reset",
-                     cmd->cmd_id);
-        }
-        portENTER_CRITICAL(&s_cancel_lock);
-        s_phase = FF_OTA_TXN_NONE;
-        portEXIT_CRITICAL(&s_cancel_lock);
     }
-    s_ota_http_client = NULL;
-    s_resume_range_hdr[0] = '\0';
-    free(resolved);
-    free(cmd);
-    vTaskDelete(NULL);
 }
 
 esp_err_t ff_ota_start(const ff_ota_cmd_t *cmd)
@@ -530,30 +539,38 @@ esp_err_t ff_ota_start(const ff_ota_cmd_t *cmd)
     if (cmd == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+
+    portENTER_CRITICAL(&s_cancel_lock);
     if (s_running) {
+        portEXIT_CRITICAL(&s_cancel_lock);
         return ESP_ERR_INVALID_STATE;
     }
-
-    ff_ota_cmd_t *copy = malloc(sizeof(*copy));
-    if (copy == NULL) {
-        return ESP_ERR_NO_MEM;
-    }
-    memcpy(copy, cmd, sizeof(*copy));
-
     strlcpy(s_running_cmd_id, cmd->cmd_id, sizeof(s_running_cmd_id));
-    portENTER_CRITICAL(&s_cancel_lock);
     s_cancel = false;
     s_phase = FF_OTA_TXN_TRANSFER;
     s_running = true;
     portEXIT_CRITICAL(&s_cancel_lock);
-    if (xTaskCreate(ota_task, "ff_ota", OTA_TASK_STACK, copy, OTA_TASK_PRIO, NULL) != pdPASS) {
-        portENTER_CRITICAL(&s_cancel_lock);
-        s_phase = FF_OTA_TXN_NONE;
-        s_running = false;
-        portEXIT_CRITICAL(&s_cancel_lock);
-        free(copy);
-        return ESP_ERR_NO_MEM;
+
+    memcpy(&s_ota_cmd, cmd, sizeof(s_ota_cmd));
+
+    if (s_ota_task == NULL) {
+        if (s_ota_stack == NULL) {
+            s_ota_stack = heap_caps_malloc(OTA_TASK_STACK * sizeof(StackType_t),
+                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
+        if (s_ota_stack != NULL) {
+            s_ota_task = xTaskCreateStatic(ota_task, "ff_ota", OTA_TASK_STACK, NULL, OTA_TASK_PRIO,
+                                           s_ota_stack, &s_ota_tcb);
+        }
+        if (s_ota_task == NULL) {
+            portENTER_CRITICAL(&s_cancel_lock);
+            s_phase = FF_OTA_TXN_NONE;
+            s_running = false;
+            portEXIT_CRITICAL(&s_cancel_lock);
+            return ESP_ERR_NO_MEM;
+        }
     }
+    xTaskNotifyGive(s_ota_task);
     return ESP_OK;
 }
 
@@ -562,9 +579,13 @@ bool ff_ota_is_handling(const char *cmd_id)
     if (cmd_id == NULL || cmd_id[0] == '\0') {
         return false;
     }
+    portENTER_CRITICAL(&s_cancel_lock);
     if (s_running) {
-        return strcmp(cmd_id, s_running_cmd_id) == 0;
+        bool same = !s_dock_staging && strcmp(cmd_id, s_running_cmd_id) == 0;
+        portEXIT_CRITICAL(&s_cancel_lock);
+        return same;
     }
+    portEXIT_CRITICAL(&s_cancel_lock);
     const esp_partition_t *running = esp_ota_get_running_partition();
     const esp_partition_t *boot = esp_ota_get_boot_partition();
     if (running == NULL || boot == NULL || boot == running) {

@@ -19,6 +19,7 @@
 
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -53,6 +54,9 @@ static volatile uint32_t s_retry_rounds;
 static volatile bool s_sync_in_flight;
 static portMUX_TYPE s_sec_lock = portMUX_INITIALIZER_UNLOCKED;
 static esp_timer_handle_t s_retry_timer;
+static StaticTask_t s_sec_tcb;
+static StackType_t *s_sec_stack;
+static TaskHandle_t s_sec_task;
 
 static void start_sync_task(void);
 
@@ -267,13 +271,11 @@ static void clear_sync_in_flight(bool failed)
     portEXIT_CRITICAL(&s_sec_lock);
 }
 
-static void secrets_sync_task(void *arg)
+static void run_secrets_sync(void)
 {
-    (void)arg;
     if (s_cfg == NULL || s_cred == NULL || s_cfg->api_base[0] == '\0' ||
         s_cred->device_id[0] == '\0' || s_cred->mqtt_pass[0] == '\0') {
         clear_sync_in_flight(true);
-        vTaskDelete(NULL);
         return;
     }
 
@@ -281,7 +283,6 @@ static void secrets_sync_task(void *arg)
     if (scratch == NULL) {
         clear_sync_in_flight(true);
         schedule_periodic_retry();
-        vTaskDelete(NULL);
         return;
     }
 
@@ -291,7 +292,6 @@ static void secrets_sync_task(void *arg)
         ESP_LOGE(TAG, "api_base too long for device-secrets URL");
         free_scratch(scratch);
         clear_sync_in_flight(true);
-        vTaskDelete(NULL);
         return;
     }
 
@@ -303,7 +303,6 @@ static void secrets_sync_task(void *arg)
                               (const unsigned char *)scratch->raw_cred, (size_t)cred_len) != 0) {
         free_scratch(scratch);
         clear_sync_in_flight(true);
-        vTaskDelete(NULL);
         return;
     }
     memset(scratch->raw_cred, 0, sizeof(scratch->raw_cred));
@@ -325,7 +324,6 @@ static void secrets_sync_task(void *arg)
         free_scratch(scratch);
         clear_sync_in_flight(true);
         schedule_periodic_retry();
-        vTaskDelete(NULL);
         return;
     }
     esp_http_client_set_header(client, "authorization", scratch->auth_hdr);
@@ -424,7 +422,15 @@ done:
     if (s_local_rev < s_target_rev) {
         schedule_periodic_retry();
     }
-    vTaskDelete(NULL);
+}
+
+static void secrets_sync_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        run_secrets_sync();
+    }
 }
 
 static void start_sync_task(void)
@@ -439,12 +445,23 @@ static void start_sync_task(void)
     if (!claimed) {
         return;
     }
-    if (xTaskCreate(secrets_sync_task, "ff_sec", SECRETS_TASK_STACK, NULL, SECRETS_TASK_PRIO,
-                    NULL) != pdPASS) {
-        ESP_LOGE(TAG, "cannot start secrets sync task");
-        clear_sync_in_flight(true);
-        schedule_periodic_retry();
+    if (s_sec_task == NULL) {
+        if (s_sec_stack == NULL) {
+            s_sec_stack = heap_caps_malloc(SECRETS_TASK_STACK * sizeof(StackType_t),
+                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
+        if (s_sec_stack != NULL) {
+            s_sec_task = xTaskCreateStatic(secrets_sync_task, "ff_sec", SECRETS_TASK_STACK, NULL,
+                                           SECRETS_TASK_PRIO, s_sec_stack, &s_sec_tcb);
+        }
+        if (s_sec_task == NULL) {
+            ESP_LOGE(TAG, "cannot start secrets sync task");
+            clear_sync_in_flight(true);
+            schedule_periodic_retry();
+            return;
+        }
     }
+    xTaskNotifyGive(s_sec_task);
 }
 
 void ff_sec_on_cfg(uint32_t target_rev, esp_mqtt_client_handle_t client,

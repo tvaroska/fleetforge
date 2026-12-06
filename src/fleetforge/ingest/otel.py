@@ -319,6 +319,7 @@ def device_snapshot(device: Device | None) -> dict[str, Any]:
         ("device.rssi_dbm", device.rssi),
         ("device.free_heap_bytes", device.free_heap),
         ("device.min_free_heap_bytes", device.min_free_heap),
+        ("device.largest_free_block_bytes", device.largest_free_block),
         ("device.uptime_s", device.uptime_s),
         ("fleetforge.secrets_rev", device.secrets_rev),
         ("fleetforge.health_at", device.health_at.isoformat() if device.health_at else None),

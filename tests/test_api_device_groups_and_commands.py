@@ -665,6 +665,7 @@ async def test_the_health_fields_ride_on_the_list_before_deploy(
         rssi=-61,
         free_heap=142000,
         min_free_heap=98000,
+        largest_free_block=65536,
         boot_ok=True,
     )
     await add_device(fleet, OTHER_ID)
@@ -689,6 +690,7 @@ async def test_the_health_fields_ride_on_the_list_before_deploy(
         "rssi": -61,
         "free_heap": 142000,
         "min_free_heap": 98000,
+        "largest_free_block": 65536,
         "boot_ok": True,
     }
     assert dt.datetime.fromisoformat(row["health"]["at"]) == now - dt.timedelta(seconds=30)

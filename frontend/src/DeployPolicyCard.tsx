@@ -39,6 +39,7 @@ export function DeployPolicyCard({
   const [maxParallel, setMaxParallel] = useState('5')
   const [minSoakS, setMinSoakS] = useState('0')
   const [minFreeHeap, setMinFreeHeap] = useState('')
+  const [minLargestBlock, setMinLargestBlock] = useState('')
   const [requireSim, setRequireSim] = useState(false)
   const [evalVersionByPolicy, setEvalVersionByPolicy] = useState<Record<string, string>>({})
   const [evalResultByPolicy, setEvalResultByPolicy] = useState<
@@ -93,9 +94,62 @@ export function DeployPolicyCard({
     setSelectedRings((prev) => prev.filter((id) => id !== groupId))
   }
 
+  function parseIntField(
+    raw: string,
+    label: string,
+    opts: { min: number; max: number; optional?: boolean },
+  ): { ok: true; value: number | undefined } | { ok: false; error: string } {
+    const trimmed = raw.trim()
+    if (trimmed === '') {
+      return opts.optional
+        ? { ok: true, value: undefined }
+        : { ok: false, error: `${label} is required.` }
+    }
+    if (!/^\d+$/.test(trimmed)) {
+      return { ok: false, error: `${label} must be a non-negative whole integer.` }
+    }
+    const parsed = Number(trimmed)
+    if (!Number.isSafeInteger(parsed) || parsed < opts.min || parsed > opts.max) {
+      return { ok: false, error: `${label} must be between ${opts.min} and ${opts.max}.` }
+    }
+    return { ok: true, value: parsed }
+  }
+
   async function handleCreate(e: FormEvent) {
     e.preventDefault()
     if (!name.trim() || !matchRef.trim() || selectedRings.length === 0) return
+    const parsedMaxParallel = parseIntField(maxParallel, 'Max parallel', { min: 1, max: 100 })
+    if (!parsedMaxParallel.ok) {
+      setStatusMsg(null)
+      setErrorMsg(parsedMaxParallel.error)
+      return
+    }
+    const parsedMinSoak = parseIntField(minSoakS, 'Min soak (s)', { min: 0, max: 86400 })
+    if (!parsedMinSoak.ok) {
+      setStatusMsg(null)
+      setErrorMsg(parsedMinSoak.error)
+      return
+    }
+    const parsedMinHeap = parseIntField(minFreeHeap, 'Min free heap (B)', {
+      min: 0,
+      max: 2 ** 40,
+      optional: true,
+    })
+    if (!parsedMinHeap.ok) {
+      setStatusMsg(null)
+      setErrorMsg(parsedMinHeap.error)
+      return
+    }
+    const parsedMinBlock = parseIntField(minLargestBlock, 'Min largest block (B)', {
+      min: 0,
+      max: 2 ** 40,
+      optional: true,
+    })
+    if (!parsedMinBlock.ok) {
+      setStatusMsg(null)
+      setErrorMsg(parsedMinBlock.error)
+      return
+    }
     setBusy(true)
     setStatusMsg(null)
     setErrorMsg(null)
@@ -105,16 +159,19 @@ export function DeployPolicyCard({
         match_mode: matchMode,
         match_ref: matchRef.trim(),
         ring_group_ids: selectedRings,
-        max_parallel: Math.max(1, Number.parseInt(maxParallel, 10) || 5),
-        min_soak_s: Math.max(0, Number.parseInt(minSoakS, 10) || 0),
+        max_parallel: parsedMaxParallel.value!,
+        min_soak_s: parsedMinSoak.value!,
         require_sim_passed: requireSim,
-        ...(minFreeHeap.trim() !== ''
-          ? { min_free_heap_bytes: Math.max(0, Number.parseInt(minFreeHeap, 10) || 0) }
+        ...(parsedMinHeap.value !== undefined ? { min_free_heap_bytes: parsedMinHeap.value } : {}),
+        ...(parsedMinBlock.value !== undefined
+          ? { min_largest_free_block_bytes: parsedMinBlock.value }
           : {}),
       })
       setPolicies((prev) => [...prev, created])
       setName('')
       setSelectedRings([])
+      setMinFreeHeap('')
+      setMinLargestBlock('')
       setStatusMsg(`Created multi-ring policy "${created.name}".`)
     } catch (err) {
       const msg = resolveLoadError(err, 'Failed to create deploy policy', onSessionExpired)
@@ -198,9 +255,10 @@ export function DeployPolicyCard({
       <p className="muted">
         Promote matching Git branches or tags through ordered device-group rings (e.g.{' '}
         <code>canary → staging → prod</code>). Any rollback, failure, safe-mode entry, fault reset,
-        or free-heap breach automatically halts promotion to the next cohort wave.
+        or free-heap / contiguous DRAM block breach automatically halts promotion to the next cohort
+        wave.
       </p>
-      <form className="compact-form" onSubmit={(e) => void handleCreate(e)}>
+      <form className="compact-form" noValidate onSubmit={(e) => void handleCreate(e)}>
         <div className="form-grid form-grid-3">
           <label>
             Policy name{' '}
@@ -278,6 +336,18 @@ export function DeployPolicyCard({
               placeholder="65536"
               value={minFreeHeap}
               onChange={(e) => setMinFreeHeap(e.target.value)}
+              disabled={busy}
+            />
+          </label>
+          <label>
+            Min largest free block (bytes, optional){' '}
+            <input
+              type="number"
+              aria-label="Policy min largest free block"
+              min={0}
+              placeholder="40960"
+              value={minLargestBlock}
+              onChange={(e) => setMinLargestBlock(e.target.value)}
               disabled={busy}
             />
           </label>
@@ -404,6 +474,9 @@ export function DeployPolicyCard({
                     {p.require_sim_passed && <code> sim=passed</code>}
                     {p.min_free_heap_bytes !== null && (
                       <code> heap&gt;={p.min_free_heap_bytes}B</code>
+                    )}
+                    {p.min_largest_free_block_bytes !== null && (
+                      <code> block&gt;={p.min_largest_free_block_bytes}B</code>
                     )}
                   </td>
                   <td>

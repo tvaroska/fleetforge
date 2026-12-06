@@ -7,6 +7,7 @@ import {
   RESET_REASON_LABELS,
   describeBoot,
   describeFaults,
+  describeHeapFragmentation,
   describeReset,
   describeVitals,
   formatMetricValue,
@@ -26,6 +27,7 @@ const health = (overrides: Record<string, unknown> = {}) => ({
   rssi: -61,
   free_heap: 142000,
   min_free_heap: 98000,
+  largest_free_block: 65536,
   boot_ok: true,
   ...overrides,
 })
@@ -103,7 +105,16 @@ describe('describeVitals', () => {
   it('omits what was not reported, and everything when nothing was', () => {
     expect(describeVitals(health({ uptime_s: null, rssi: null }), true)?.parts).toEqual(['heap low 95.7 KiB'])
     expect(
-      describeVitals(health({ uptime_s: null, rssi: null, min_free_heap: null, free_heap: null }), true),
+      describeVitals(
+        health({
+          uptime_s: null,
+          rssi: null,
+          min_free_heap: null,
+          free_heap: null,
+          largest_free_block: null,
+        }),
+        true,
+      ),
     ).toBeNull()
     expect(describeVitals(null, true)).toBeNull()
   })
@@ -122,5 +133,51 @@ describe('formatMetricValue', () => {
     expect(formatMetricValue(1234567.891)).toBe('1234570')
     expect(formatMetricValue(-2.5)).toBe('-2.5')
     expect(formatMetricValue(Number.NaN)).toBe('NaN')
+  })
+})
+
+describe('describeHeapFragmentation', () => {
+  it('returns null when unreported or contiguous headroom is healthy', () => {
+    expect(describeHeapFragmentation(null)).toBeNull()
+    expect(describeHeapFragmentation(health({ largest_free_block: null }))).toBeNull()
+    expect(
+      describeHeapFragmentation(health({ free_heap: 131072, largest_free_block: 81920 })),
+    ).toBeNull()
+  })
+
+  it('warns when contiguous block drops below 40 KiB or 50% of free heap', () => {
+    const lowBlock = describeHeapFragmentation(
+      health({ free_heap: 65536, largest_free_block: 36864 }),
+    )
+    expect(lowBlock?.severity).toBe('warn')
+    expect(lowBlock?.label).toBe('DRAM fragmentation warning')
+    expect(lowBlock?.detail).toContain('36.0 KiB')
+
+    const lowRatio = describeHeapFragmentation(
+      health({ free_heap: 142000, largest_free_block: 65536 }),
+    )
+    expect(lowRatio?.severity).toBe('warn')
+    expect(lowRatio?.ratioPct).toBe(46)
+  })
+
+  it('marks critical fragmentation below 24 KiB or 25% contiguous ratio', () => {
+    const crit = describeHeapFragmentation(
+      health({ free_heap: 131072, largest_free_block: 16384 }),
+    )
+    expect(crit?.severity).toBe('bad')
+    expect(crit?.label).toBe('CRITICAL DRAM fragmentation')
+    expect(crit?.ratioPct).toBe(13)
+  })
+
+  it('handles zero free_heap / zero largest_free_block and ignores negative or non-finite values', () => {
+    const zeroAll = describeHeapFragmentation(health({ free_heap: 0, largest_free_block: 0 }))
+    expect(zeroAll?.severity).toBe('bad')
+    expect(zeroAll?.ratioPct).toBeNull()
+    expect(zeroAll?.detail).toContain('0 B')
+
+    expect(describeHeapFragmentation(health({ free_heap: 65536, largest_free_block: -1 }))).toBeNull()
+    expect(
+      describeHeapFragmentation(health({ free_heap: 65536, largest_free_block: Number.NaN })),
+    ).toBeNull()
   })
 })

@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -76,6 +77,8 @@ static esp_mqtt_client_handle_t s_client;
 static const char *s_topic;
 static volatile bool s_connected;
 static TaskHandle_t s_task;
+static StaticTask_t s_tel_tcb;
+static StackType_t *s_tel_stack;
 
 /* Only the flush task touches it: static, to keep that task's stack small. */
 static char s_payload[FF_TELEMETRY_PAYLOAD_MAX + 1];
@@ -244,10 +247,16 @@ void ff_telemetry_session_up(esp_mqtt_client_handle_t client, const char *topic)
     s_topic = topic;
     s_connected = true;
     if (s_task == NULL) {
-        if (xTaskCreate(flush_task, "ff_tel", FF_TELEMETRY_STACK, NULL, FF_TELEMETRY_PRIO,
-                        &s_task) != pdPASS) {
+        if (s_tel_stack == NULL) {
+            s_tel_stack = heap_caps_malloc(FF_TELEMETRY_STACK * sizeof(StackType_t),
+                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
+        if (s_tel_stack != NULL) {
+            s_task = xTaskCreateStatic(flush_task, "ff_tel", FF_TELEMETRY_STACK, NULL,
+                                       FF_TELEMETRY_PRIO, s_tel_stack, &s_tel_tcb);
+        }
+        if (s_task == NULL) {
             ESP_LOGE(TAG, "cannot start the telemetry task; samples stay buffered");
-            s_task = NULL;
             return;
         }
     }

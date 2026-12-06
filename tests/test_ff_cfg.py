@@ -44,6 +44,7 @@ from tests.agent_test_helpers import (
     FF_IDENTITY_C,
     FF_OTA_C,
     _code,
+    _function_body,
     spec_hb_keys,
 )
 
@@ -530,10 +531,15 @@ class TestTheReportedVersionIsTheRunningOne:
 
     def test_announce_and_heartbeat_both_use_it(self) -> None:
         source = _code(FF_IDENTITY_C)
+        announce = _function_body(source, "announce_object")
+        heartbeat = _function_body(source, "ff_identity_heartbeat_json")
         assert (
-            source.count('cJSON_AddStringToObject(root, "fw_version", ff_identity_fw_version());')
-            == 2
-        ), "up/announce and up/hb must both take fw_version from the running image"
+            'cJSON_AddStringToObject(root, "fw_version", ff_identity_fw_version());' in announce
+        ), "up/announce must take fw_version from the running image"
+        assert (
+            'append_str_field(out, cap, &pos, true, "fw_version", ff_identity_fw_version())'
+            in heartbeat
+        ), "up/hb must take fw_version from the running image"
 
     def test_the_ota_path_cannot_report_a_version(self) -> None:
         """`ff_ota_cmd_t::version` is the version the SERVER asked for. It reaches one log

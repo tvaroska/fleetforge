@@ -34,6 +34,7 @@
 
 #ifdef FF_OTA_INTERNAL_IMPL
 #define s_running ff_ota__running
+#define s_dock_staging ff_ota__dock_staging
 #define s_cancel_lock ff_ota__cancel_lock
 #define s_ota_http_client ff_ota__http_client
 #define s_resume_range_hdr ff_ota__resume_range_hdr
@@ -52,6 +53,7 @@
 #define run_cargo_ota ff_ota__run_cargo_ota
 
 extern volatile bool s_running;
+extern volatile bool s_dock_staging;
 extern portMUX_TYPE s_cancel_lock;
 extern esp_http_client_handle_t s_ota_http_client;
 extern char s_resume_range_hdr[48];

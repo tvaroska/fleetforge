@@ -305,5 +305,6 @@ def _health_values(health: HeartbeatPayload, at: dt.datetime) -> dict[str, Any]:
         "rssi": health.rssi,
         "free_heap": health.free_heap,
         "min_free_heap": health.min_free_heap,
+        "largest_free_block": health.largest_free_block,
         "boot_ok": health.boot_ok,
     }

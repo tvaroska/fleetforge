@@ -12,6 +12,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -102,13 +103,19 @@ const char *ff_device_id(void);
 bool ff_identity_mac_is_blank(void);
 
 /*
- * The three payloads. Each returns a heap string the caller must free() — cJSON's own
+ * Announce and enroll payloads return a heap string the caller must free() — cJSON's own
  * allocation, printed unformatted (compact), exactly as the simulator's `encode()` does.
  * NULL on allocation failure.
+ *
+ * Heartbeats run on every steady-state tick, so ff_identity_heartbeat_json() formats
+ * compact JSON directly into a caller-provided static buffer with zero heap allocation
+ * (M2 F-3). Returns the byte length (> 0), or -1 on invalid arguments or truncation.
  */
+#define FF_HEARTBEAT_JSON_MAX 384
+
 char *ff_identity_announce_json(const ff_cfg_t *cfg);
 char *ff_identity_enroll_body(const ff_cfg_t *cfg);
-char *ff_identity_heartbeat_json(uint32_t uptime_s);
+int ff_identity_heartbeat_json(uint32_t uptime_s, char *out, size_t cap);
 
 #if defined(ARDUINO)
 /* R3-fw-3, Arduino builds only. An Arduino build's esp_app_desc_t.version is the core's

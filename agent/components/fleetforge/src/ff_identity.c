@@ -27,6 +27,7 @@
 #include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_flash.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_ota_ops.h"
@@ -722,33 +723,132 @@ char *ff_identity_enroll_body(const ff_cfg_t *cfg)
     return json;
 }
 
-char *ff_identity_heartbeat_json(uint32_t uptime_s)
+static bool append_raw(char *out, size_t cap, size_t *pos, const char *text)
 {
-    cJSON *root = cJSON_CreateObject();
-    if (root == NULL) {
-        return NULL;
+    const size_t len = strlen(text);
+    if (len >= cap - *pos) {
+        return false;
     }
-    cJSON_AddStringToObject(root, "fw_version", ff_identity_fw_version());
-    cJSON_AddNumberToObject(root, "uptime_s", uptime_s);
+    memcpy(out + *pos, text, len + 1);
+    *pos += len;
+    return true;
+}
 
-    /* An Ethernet (or, later, a cellular) board has no RSSI. It reports **null** rather
-     * than a plausible-looking number: a sentinel like 0 or -127 in a health field is a
-     * lie the dashboard cannot distinguish from a real reading. Proposed as an additive
-     * clarification to spec/device-protocol.md -> up/hb. */
+static bool append_key(char *out, size_t cap, size_t *pos, bool first, const char *key)
+{
+    int n = snprintf(out + *pos, cap - *pos, "%s\"%s\":", first ? "{" : ",", key);
+    if (n < 0 || (size_t)n >= cap - *pos) {
+        return false;
+    }
+    *pos += (size_t)n;
+    return true;
+}
+
+static bool append_str_field(char *out, size_t cap, size_t *pos, bool first, const char *key,
+                             const char *val)
+{
+    if (!append_key(out, cap, pos, first, key) || !append_raw(out, cap, pos, "\"")) {
+        return false;
+    }
+    for (const unsigned char *p = (const unsigned char *)(val != NULL ? val : ""); *p != '\0';
+         p++) {
+        char esc[8];
+        const char *rep = NULL;
+        switch (*p) {
+        case '"':
+            rep = "\\\"";
+            break;
+        case '\\':
+            rep = "\\\\";
+            break;
+        case '\b':
+            rep = "\\b";
+            break;
+        case '\f':
+            rep = "\\f";
+            break;
+        case '\n':
+            rep = "\\n";
+            break;
+        case '\r':
+            rep = "\\r";
+            break;
+        case '\t':
+            rep = "\\t";
+            break;
+        default:
+            if (*p < 0x20U) {
+                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)*p);
+                rep = esc;
+            } else {
+                esc[0] = (char)*p;
+                esc[1] = '\0';
+                rep = esc;
+            }
+            break;
+        }
+        if (!append_raw(out, cap, pos, rep)) {
+            return false;
+        }
+    }
+    return append_raw(out, cap, pos, "\"");
+}
+
+static bool append_u32_field(char *out, size_t cap, size_t *pos, const char *key, uint32_t val)
+{
+    if (!append_key(out, cap, pos, false, key)) {
+        return false;
+    }
+    int n = snprintf(out + *pos, cap - *pos, "%" PRIu32, val);
+    if (n < 0 || (size_t)n >= cap - *pos) {
+        return false;
+    }
+    *pos += (size_t)n;
+    return true;
+}
+
+static bool append_rssi_field(char *out, size_t cap, size_t *pos, const char *key)
+{
+    if (!append_key(out, cap, pos, false, key)) {
+        return false;
+    }
     int rssi = 0;
-    if (ff_net_rssi(&rssi)) {
-        cJSON_AddNumberToObject(root, "rssi", rssi);
-    } else {
-        cJSON_AddNullToObject(root, "rssi");
+    int n = ff_net_rssi(&rssi) ? snprintf(out + *pos, cap - *pos, "%d", rssi)
+                               : snprintf(out + *pos, cap - *pos, "null");
+    if (n < 0 || (size_t)n >= cap - *pos) {
+        return false;
     }
+    *pos += (size_t)n;
+    return true;
+}
 
-    cJSON_AddNumberToObject(root, "free_heap", esp_get_free_heap_size());
-    /* R4-fw-1: the low-water mark since this boot, the leak signal a crash-looping board
-     * lacks (free_heap alone recovers between samples). Always available, never null. */
-    cJSON_AddNumberToObject(root, "min_free_heap", esp_get_minimum_free_heap_size());
-    cJSON_AddBoolToObject(root, "boot_ok", boot_ok());
+static bool append_bool_field(char *out, size_t cap, size_t *pos, const char *key, bool val)
+{
+    if (!append_key(out, cap, pos, false, key)) {
+        return false;
+    }
+    return append_raw(out, cap, pos, val ? "true" : "false");
+}
 
-    char *json = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    return json;
+/* M2 F-2 & F-3: format `up/hb` directly into caller storage with zero cJSON/heap churn,
+ * reporting `largest_free_block` (`MALLOC_CAP_INTERNAL`) beside `min_free_heap`. */
+int ff_identity_heartbeat_json(uint32_t uptime_s, char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return -1;
+    }
+    size_t pos = 0;
+    out[0] = '\0';
+    if (!append_str_field(out, cap, &pos, true, "fw_version", ff_identity_fw_version()) ||
+        !append_u32_field(out, cap, &pos, "uptime_s", uptime_s) ||
+        !append_rssi_field(out, cap, &pos, "rssi") ||
+        !append_u32_field(out, cap, &pos, "free_heap", esp_get_free_heap_size()) ||
+        !append_u32_field(out, cap, &pos, "min_free_heap", esp_get_minimum_free_heap_size()) ||
+        !append_u32_field(out, cap, &pos, "largest_free_block", (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) ||
+        !append_bool_field(out, cap, &pos, "boot_ok", boot_ok()) ||
+        !append_raw(out, cap, &pos, "}")) {
+        out[0] = '\0';
+        return -1;
+    }
+    return (int)pos;
 }

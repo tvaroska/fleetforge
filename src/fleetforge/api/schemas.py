@@ -463,6 +463,7 @@ class HealthSnapshot(BaseModel):
     rssi: int | None
     free_heap: int | None
     min_free_heap: int | None
+    largest_free_block: int | None
     boot_ok: bool | None
 
 

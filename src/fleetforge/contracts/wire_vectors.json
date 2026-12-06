@@ -133,6 +133,7 @@
         "rssi": -61,
         "free_heap": 142000,
         "min_free_heap": 98000,
+        "largest_free_block": 65536,
         "boot_ok": true
       }
     },
@@ -146,6 +147,7 @@
         "rssi": -55,
         "free_heap": 150000,
         "min_free_heap": 120000,
+        "largest_free_block": 96000,
         "boot_ok": false
       }
     },
@@ -159,6 +161,7 @@
         "rssi": -61,
         "free_heap": 142000,
         "min_free_heap": 98000,
+        "largest_free_block": 65536,
         "boot_ok": true
       }
     },

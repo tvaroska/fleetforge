@@ -237,13 +237,14 @@ def _bounded_int(value: object, low: int, high: int) -> int | None:
 class HeartbeatPayload(_TolerantPayload):
     """`up/hb` — the liveness beat, and since R4-be-1 the health snapshot.
 
-    `{"fw_version","uptime_s","rssi","free_heap","min_free_heap","boot_ok"}`
-    (`spec/device-protocol.md` -> `up/hb`). The five health fields are written as a group
+    `{"fw_version","uptime_s","rssi","free_heap","min_free_heap","largest_free_block","boot_ok"}`
+    (`spec/device-protocol.md` -> `up/hb`). The six health fields are written as a group
     on every live heartbeat (`store.py::_health_values`), so each is **tolerant**: a
     malformed one is `None` ("not reported"), never a `ValidationError` that would lose
     the heartbeat, its `last_seen` and its `fw_version`. `rssi` is null on ethernet;
-    `min_free_heap` is absent from agents before 0.5.0 (R4-fw-1); `boot_ok` must be a
-    real JSON boolean (`1` is not coerced).
+    `min_free_heap` is absent from agents before 0.5.0 (R4-fw-1); `largest_free_block` is
+    absent from agents before 0.10.0 (M2 F-2); `boot_ok` must be a real JSON boolean
+    (`1` is not coerced).
     """
 
     fw_version: str | None = None
@@ -251,6 +252,7 @@ class HeartbeatPayload(_TolerantPayload):
     rssi: int | None = None
     free_heap: int | None = None
     min_free_heap: int | None = None
+    largest_free_block: int | None = None
     boot_ok: bool | None = None
 
     @field_validator("uptime_s", mode="before")
@@ -263,7 +265,7 @@ class HeartbeatPayload(_TolerantPayload):
     def _plausible_rssi(cls, value: object) -> int | None:
         return _bounded_int(value, RSSI_MIN_DBM, 0)
 
-    @field_validator("free_heap", "min_free_heap", mode="before")
+    @field_validator("free_heap", "min_free_heap", "largest_free_block", mode="before")
     @classmethod
     def _plausible_heap(cls, value: object) -> int | None:
         return _bounded_int(value, 0, HEAP_MAX_BYTES)

@@ -38,6 +38,7 @@ const SAMPLE_POLICY: DeployPolicySummary = {
   require_sim_passed: true,
   min_soak_s: 60,
   min_free_heap_bytes: 65536,
+  min_largest_free_block_bytes: 40960,
   enabled: true,
   created_at: '2026-11-19T17:00:00Z',
   updated_at: '2026-11-19T17:00:00Z',
@@ -112,6 +113,7 @@ describe('DeployPolicyCard', () => {
       }),
     )
     expect(screen.getByTestId('deploy-policy-row').textContent).toContain('canary → prod')
+    expect(screen.getByTestId('deploy-policy-row').textContent).toContain('block>=40960B')
 
     fireEvent.change(screen.getByLabelText('Evaluate version for canary-to-prod'), {
       target: { value: '2.0.0' },
@@ -137,6 +139,65 @@ describe('DeployPolicyCard', () => {
     expect(screen.queryByTestId('confirm-evaluate-policy')).not.toBeInTheDocument()
     expect(screen.getByTestId('policy-eval-summary').textContent).toContain(
       'ring 0 halted: device a4cf12b3de01 rolled_back on version 2.0.0',
+    )
+  })
+
+  it('submits min_largest_free_block_bytes and rejects invalid non-integer bounds', async () => {
+    vi.spyOn(api, 'listPolicies').mockResolvedValue({ policies: [] })
+    const createSpy = vi.spyOn(api, 'createPolicy').mockResolvedValue(SAMPLE_POLICY)
+
+    render(
+      <DeployPolicyCard
+        projectSlug="default"
+        active={true}
+        groups={GROUPS}
+        onDeployed={() => {}}
+        onSessionExpired={() => {}}
+      />,
+    )
+    await waitFor(() => expect(api.listPolicies).toHaveBeenCalledWith('default'))
+
+    fireEvent.change(screen.getByLabelText('Policy name'), { target: { value: 'dram-guard' } })
+    fireEvent.change(screen.getByLabelText('Add cohort ring'), { target: { value: GROUPS[0]!.id } })
+
+    // Invalid negative value surfaces alert without submitting.
+    fireEvent.change(screen.getByLabelText('Policy min largest free block'), {
+      target: { value: '-10' },
+    })
+    fireEvent.click(screen.getByTestId('create-policy-btn'))
+    expect(createSpy).not.toHaveBeenCalled()
+    expect(screen.getByRole('alert').textContent).toContain('non-negative whole integer')
+
+    // Valid zero submits `0` explicitly.
+    fireEvent.change(screen.getByLabelText('Policy min largest free block'), {
+      target: { value: '0' },
+    })
+    fireEvent.click(screen.getByTestId('create-policy-btn'))
+    await waitFor(() =>
+      expect(createSpy).toHaveBeenCalledWith(
+        'default',
+        expect.objectContaining({
+          name: 'dram-guard',
+          min_largest_free_block_bytes: 0,
+        }),
+      ),
+    )
+
+    // Positive integer submits cleanly after form resets.
+    fireEvent.change(screen.getByLabelText('Policy name'), { target: { value: 'dram-guard-2' } })
+    fireEvent.change(screen.getByLabelText('Add cohort ring'), { target: { value: GROUPS[0]!.id } })
+    fireEvent.change(screen.getByLabelText('Policy min largest free block'), {
+      target: { value: '40960' },
+    })
+    fireEvent.click(screen.getByTestId('create-policy-btn'))
+    await waitFor(() =>
+      expect(createSpy).toHaveBeenCalledWith(
+        'default',
+        expect.objectContaining({
+          name: 'dram-guard-2',
+          min_largest_free_block_bytes: 40960,
+        }),
+      ),
     )
   })
 

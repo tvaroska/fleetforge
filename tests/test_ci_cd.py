@@ -526,3 +526,29 @@ def test_offline_wheel_packages_contracts_and_imports_under_isolated_python(
         check=False,
     )
     assert proc_probe.returncode == 0, proc_probe.stdout + proc_probe.stderr
+
+
+def test_agent_sdkconfig_enables_dynamic_mbedtls_buffer_freeing() -> None:
+    """M2 F-1: `agent/sdkconfig.defaults` matches starter template dynamic mbedTLS DRAM freeing."""
+    repo_root = Path(__file__).resolve().parents[1]
+    agent_cfg = {
+        line.strip()
+        for line in (repo_root / "agent" / "sdkconfig.defaults")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    template_cfg = {
+        line.strip()
+        for line in (repo_root / "templates" / "esp-idf" / "sdkconfig.defaults")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    required = {
+        "CONFIG_MBEDTLS_DYNAMIC_BUFFER=y",
+        "CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y",
+        "CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT=y",
+    }
+    assert required <= template_cfg
+    assert required <= agent_cfg

@@ -381,6 +381,7 @@ class DeviceIdentity:
             "rssi": -61,
             "free_heap": 142000,
             "min_free_heap": 98000,
+            "largest_free_block": 65536,
             "boot_ok": boot_ok,
         }
 

@@ -94,10 +94,13 @@ def test_the_in_flight_answer_comes_first_and_does_not_fall_through() -> None:
     in_flight = body.index("if (s_running)")
     assert in_flight < body.index("esp_ota_get_boot_partition(")
     assert in_flight < body.index("ff_txn_load(")
+    assert body.index("portENTER_CRITICAL(&s_cancel_lock)") < in_flight
     # A running update for another id answers false right there: between finish() and
     # `done:` the record and the boot pointer belong to the RUNNING update.
     branch = body[in_flight : body.index("}", in_flight)]
-    assert "return strcmp(cmd_id, s_running_cmd_id) == 0;" in branch
+    assert "strcmp(cmd_id, s_running_cmd_id) == 0" in branch
+    assert "!s_dock_staging" in branch
+    assert "return same;" in branch
 
 
 def test_the_running_id_has_one_writer_before_the_flag_goes_up() -> None:
@@ -122,8 +125,11 @@ def test_the_running_id_has_one_writer_before_the_flag_goes_up() -> None:
 
 def test_ff_ota_start_still_refuses_while_running() -> None:
     start = _function_body(_code(read_c_family("ff_ota")), "ff_ota_start")
+    lock = start.index("portENTER_CRITICAL(&s_cancel_lock)")
     guard = start.index("if (s_running)")
+    assert lock < guard, "ff_ota_start must check s_running atomically under s_cancel_lock"
     assert "return ESP_ERR_INVALID_STATE;" in start[guard : start.index("}", guard)]
+    assert start.index("s_running = true") < start.index("memcpy(&s_ota_cmd")
 
 
 async def test_stage_id_survives_its_own_reboot(

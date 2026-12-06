@@ -233,6 +233,7 @@ export type DeployPolicyCreate = {
   require_sim_passed?: boolean
   min_soak_s?: number
   min_free_heap_bytes?: number | null
+  min_largest_free_block_bytes?: number | null
   enabled?: boolean
 }
 export type DeployPolicyEvaluateRequest = { version: string; resume?: boolean }
@@ -256,6 +257,7 @@ export type DeployPolicySummary = {
   require_sim_passed: boolean
   min_soak_s: number
   min_free_heap_bytes: number | null
+  min_largest_free_block_bytes: number | null
   enabled: boolean
   created_at: string
   updated_at: string
@@ -269,6 +271,7 @@ export type DeployPolicyUpdate = {
   require_sim_passed?: boolean | null
   min_soak_s?: number | null
   min_free_heap_bytes?: number | null
+  min_largest_free_block_bytes?: number | null
   enabled?: boolean | null
 }
 export type DeployPrecheck = {
@@ -477,6 +480,7 @@ export type HealthSnapshot = {
   rssi: number | null
   free_heap: number | null
   min_free_heap: number | null
+  largest_free_block: number | null
   boot_ok: boolean | null
 }
 export type LoginRequest = { username?: string; password: string }

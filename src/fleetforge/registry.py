@@ -141,6 +141,7 @@ async def enroll_device(
             "rssi": None,
             "free_heap": None,
             "min_free_heap": None,
+            "largest_free_block": None,
             "boot_ok": None,
             "updated_at": func.now(),
         }

@@ -332,6 +332,7 @@ def health(device: Device) -> tuple[object, ...]:
         device.rssi,
         device.free_heap,
         device.min_free_heap,
+        device.largest_free_block,
         device.boot_ok,
     )
 
@@ -347,6 +348,7 @@ async def test_the_spec_heartbeat_lands_verbatim(session: AsyncSession) -> None:
         example["rssi"],
         example["free_heap"],
         example["min_free_heap"],
+        example["largest_free_block"],
         example["boot_ok"],
     )
     assert device.fw_version == example["fw_version"]
@@ -362,6 +364,9 @@ async def test_the_spec_heartbeat_lands_verbatim(session: AsyncSession) -> None:
         ("rssi", 5),
         ("uptime_s", 10**12),
         ("min_free_heap", 2**41),
+        ("largest_free_block", 2**41),
+        ("largest_free_block", -1),
+        ("largest_free_block", False),
     ],
 )
 async def test_a_malformed_health_field_is_null_and_keeps_the_heartbeat(
@@ -374,19 +379,30 @@ async def test_a_malformed_health_field_is_null_and_keeps_the_heartbeat(
     assert event is not None
     assert (device.fw_version, device.last_seen, device.health_at) == ("9.9.9", NOW, NOW)
     assert getattr(device, field) is None
-    others = {"uptime_s", "rssi", "free_heap", "min_free_heap", "boot_ok"} - {field}
+    others = {
+        "uptime_s",
+        "rssi",
+        "free_heap",
+        "min_free_heap",
+        "largest_free_block",
+        "boot_ok",
+    } - {field}
     assert all(getattr(device, name) is not None for name in others)
 
 
 async def test_each_heartbeat_is_the_whole_report(session: AsyncSession) -> None:
-    """An agent before 0.5.0 sends no `min_free_heap`: NULL, not the previous board's value."""
+    """Older agents omit `min_free_heap` / `largest_free_block`: NULL, never stale values."""
     await seed_device(session)
     await publish(session, "hb", spec_hb_example())
-    old_agent = {k: v for k, v in spec_hb_example().items() if k != "min_free_heap"}
+    old_agent = {
+        k: v
+        for k, v in spec_hb_example().items()
+        if k not in {"min_free_heap", "largest_free_block"}
+    }
     await publish(session, "hb", {**old_agent, "rssi": None}, at=at(60))
     device = await reload(session)
     assert device.health_at == at(60)
-    assert (device.min_free_heap, device.rssi) == (None, None)
+    assert (device.min_free_heap, device.largest_free_block, device.rssi) == (None, None, None)
     assert device.free_heap == spec_hb_example()["free_heap"]
 
 
@@ -536,7 +552,13 @@ async def test_a_log_line_keeps_the_boards_heartbeat_context(session: AsyncSessi
     await publish(
         session,
         "hb",
-        {"fw_version": "2.0.1", "uptime_s": 77, "rssi": -61, "free_heap": 41000},
+        {
+            "fw_version": "2.0.1",
+            "uptime_s": 77,
+            "rssi": -61,
+            "free_heap": 41000,
+            "largest_free_block": 28672,
+        },
         at=NOW + dt.timedelta(seconds=1),
     )
     await publish(
@@ -556,6 +578,7 @@ async def test_a_log_line_keeps_the_boards_heartbeat_context(session: AsyncSessi
     assert warm.context is not None
     assert warm.context["device.rssi_dbm"] == -61
     assert warm.context["device.free_heap_bytes"] == 41000
+    assert warm.context["device.largest_free_block_bytes"] == 28672
     assert warm.context["device.uptime_s"] == 77
     assert warm.context["firmware.version"] == "2.0.1"
     assert warm.context["fleetforge.secrets_rev"] == 2

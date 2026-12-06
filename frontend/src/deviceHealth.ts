@@ -11,8 +11,8 @@
 //   exhaustive switch: an agent newer than this dashboard shows its reason as itself,
 //   unbadged, because we must not claim a fault we cannot name.
 // - Monochrome theme (`index.css`): the warning is a word, a weight and a box, never a tint.
-// - There is no low-heap or weak-RSSI threshold: neither the spec nor the server defines
-//   one, and inventing a number would be a product decision, not rendering.
+// - There is no generic weak-RSSI threshold, while DRAM fragmentation warnings use
+//   ESP32 contiguous TLS/OTA headroom floors (`largest_free_block` vs `free_heap`, M2 F-2).
 // - Not `health.ts`: that module is the API's `/v1/healthz` poll.
 
 import { type FaultResets, type HealthSnapshot } from './api'
@@ -112,8 +112,66 @@ export function describeVitals(
   const notes: string[] = []
   if (health.min_free_heap !== null) notes.push('heap low: lowest free heap since this boot')
   if (health.free_heap !== null) notes.push(`free now ${formatBytes(health.free_heap)}`)
+  if (health.largest_free_block !== null) {
+    notes.push(`largest block ${formatBytes(health.largest_free_block)}`)
+  }
   notes.push(`reported ${formatAt(health.at)}`)
   return { parts, stale: !online, title: notes.join('; ') }
+}
+
+const DRAM_BLOCK_CRITICAL_BYTES = 24 * 1024
+const DRAM_BLOCK_WARN_BYTES = 40 * 1024
+const DRAM_CONTIGUOUS_CRITICAL_RATIO = 0.25
+const DRAM_CONTIGUOUS_WARN_RATIO = 0.5
+
+export type HeapFragmentationWarning = {
+  severity: 'warn' | 'bad'
+  label: string
+  detail: string
+  ratioPct: number | null
+}
+
+/**
+ * Evaluate contiguous internal DRAM headroom (`largest_free_block` vs `free_heap`, M2 F-2).
+ * Returns `null` when unreported or healthy so healthy boards stay calm.
+ */
+export function describeHeapFragmentation(
+  health: HealthSnapshot | null | undefined,
+): HeapFragmentationWarning | null {
+  const block = health?.largest_free_block
+  if (block === undefined || block === null || !Number.isFinite(block) || block < 0) return null
+  const rawFreeHeap = health?.free_heap
+  const freeHeap =
+    rawFreeHeap !== undefined &&
+    rawFreeHeap !== null &&
+    Number.isFinite(rawFreeHeap) &&
+    rawFreeHeap > 0
+      ? rawFreeHeap
+      : null
+  const ratio = freeHeap !== null ? Math.min(1, block / freeHeap) : null
+  const ratioPct = ratio !== null ? Math.round(ratio * 100) : null
+  const ratioText =
+    ratioPct !== null && freeHeap !== null
+      ? ` (${ratioPct}% of ${formatBytes(freeHeap)} free heap)`
+      : ''
+
+  if (block < DRAM_BLOCK_CRITICAL_BYTES || (ratio !== null && ratio < DRAM_CONTIGUOUS_CRITICAL_RATIO)) {
+    return {
+      severity: 'bad',
+      label: 'CRITICAL DRAM fragmentation',
+      detail: `largest contiguous internal block is ${formatBytes(block)}${ratioText} — TLS handshakes and OTA staging risk allocation failure.`,
+      ratioPct,
+    }
+  }
+  if (block < DRAM_BLOCK_WARN_BYTES || (ratio !== null && ratio < DRAM_CONTIGUOUS_WARN_RATIO)) {
+    return {
+      severity: 'warn',
+      label: 'DRAM fragmentation warning',
+      detail: `largest contiguous internal block is ${formatBytes(block)}${ratioText} — monitor contiguous headroom before OTA.`,
+      ratioPct,
+    }
+  }
+  return null
 }
 
 /** Integers as they are, anything else to 6 significant digits without trailing zeros. */

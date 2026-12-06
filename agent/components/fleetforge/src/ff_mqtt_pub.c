@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "ff_identity_internal.h"
@@ -17,6 +18,13 @@
 #include "ff_telemetry_internal.h"
 
 static const char *TAG = "ff-mqtt";
+
+#define HEARTBEAT_TASK_STACK 4096
+#define HEARTBEAT_TASK_PRIO 4
+
+static StaticTask_t s_hb_tcb;
+static StackType_t *s_hb_stack;
+static char s_hb_payload[FF_HEARTBEAT_JSON_MAX];
 
 static void heartbeat_task(void *arg)
 {
@@ -27,14 +35,15 @@ static void heartbeat_task(void *arg)
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(hb_s * 1000U));
         uint32_t uptime_s = (uint32_t)((esp_timer_get_time() - boot_us) / 1000000);
-        char *payload = ff_identity_heartbeat_json(uptime_s);
-        if (payload == NULL) {
+        int len = ff_identity_heartbeat_json(uptime_s, s_hb_payload, sizeof(s_hb_payload));
+        if (len <= 0) {
+            ESP_LOGE(TAG, "heartbeat JSON formatting failed (buffer %u B)",
+                     (unsigned)sizeof(s_hb_payload));
             continue;
         }
-        int id = esp_mqtt_client_publish(ctx->client, ctx->topic_hb, payload, 0, QOS, 0);
+        int id = esp_mqtt_client_publish(ctx->client, ctx->topic_hb, s_hb_payload, len, QOS, 0);
         ESP_LOGI(TAG, "publish %s (qos 1, no retain, msg_id %d, uptime %" PRIu32 " s)",
                  ctx->topic_hb, id, uptime_s);
-        free(payload);
     }
 }
 
@@ -75,9 +84,16 @@ void on_connected(ff_mqtt_ctx_t *ctx)
     report_txn_on_connect();
 
     if (ctx->heartbeat == NULL) {
-        if (xTaskCreate(heartbeat_task, "ff_hb", 4096, ctx, 4, &ctx->heartbeat) != pdPASS) {
+        if (s_hb_stack == NULL) {
+            s_hb_stack = heap_caps_malloc(HEARTBEAT_TASK_STACK * sizeof(StackType_t),
+                                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
+        if (s_hb_stack != NULL) {
+            ctx->heartbeat = xTaskCreateStatic(heartbeat_task, "ff_hb", HEARTBEAT_TASK_STACK, ctx,
+                                               HEARTBEAT_TASK_PRIO, s_hb_stack, &s_hb_tcb);
+        }
+        if (ctx->heartbeat == NULL) {
             ESP_LOGE(TAG, "cannot start the heartbeat task");
-            ctx->heartbeat = NULL;
         } else {
             ESP_LOGI(TAG, "heartbeat every %d s -> %s (not retained)", ctx->cfg->hb_s,
                      ctx->topic_hb);

@@ -491,6 +491,7 @@ class TestOtelExporter:
             rssi=-61,
             free_heap=41_000,
             min_free_heap=38_200,
+            largest_free_block=28_672,
             uptime_s=77,
             health_at=dt.datetime(2026, 11, 6, 2, 0, 0, tzinfo=dt.UTC),
         )
@@ -527,6 +528,7 @@ class TestOtelExporter:
         assert rec["device.rssi_dbm"] == {"intValue": "-61"}
         assert rec["device.free_heap_bytes"] == {"intValue": "41000"}
         assert rec["device.min_free_heap_bytes"] == {"intValue": "38200"}
+        assert rec["device.largest_free_block_bytes"] == {"intValue": "28672"}
         assert rec["device.uptime_s"] == {"intValue": "77"}
         assert rec["firmware.version"] == {"stringValue": "2.0.1"}
         assert rec["fleetforge.health_at"] == {"stringValue": "2026-11-06T02:00:00+00:00"}

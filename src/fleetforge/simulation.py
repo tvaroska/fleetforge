@@ -84,6 +84,12 @@ _SERIAL_FAIL_MARKERS: tuple[str, ...] = (
     "FF_SIM_PANIC",
     "FF_SIM_SELFTEST_FAIL",
     "FF_FAULT_TEST=",
+    "CORRUPT HEAP:",
+    "multi_heap_internal_poison",
+    "Stack canary watchpoint triggered",
+    "stack smashing protect failure",
+    "ERROR*** A stack overflow in task",
+    "assert failed:",
     "Guru Meditation Error",
     "LoadProhibited",
     "StoreProhibited",
@@ -92,6 +98,13 @@ _SERIAL_FAIL_MARKERS: tuple[str, ...] = (
     "selftest timed out",
     "rolled_back",
     "invalid header",
+)
+
+DEBUG_HEAP_SDKCONFIG_FLAGS: tuple[str, ...] = (
+    "CONFIG_HEAP_POISONING_COMPREHENSIVE=y",
+    "CONFIG_COMPILER_STACK_CHECK_MODE_STRONG=y",
+    "CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y",
+    "CONFIG_FREERTOS_WATCHPOINT_END_OF_STACK=y",
 )
 
 
@@ -228,11 +241,13 @@ class EspressifQemuSimRunner:
         self,
         *,
         timeout_s: float = 20.0,
+        post_pass_settle_s: float = 0.25,
         qemu_bin_override: str | None = None,
         pytest_harness_dir: Path | None = None,
         boot_bundle_dir: Path | None = None,
     ) -> None:
         self._timeout_s = timeout_s
+        self._post_pass_settle_s = max(0.0, post_pass_settle_s)
         self._qemu_bin_override = qemu_bin_override
         self._pytest_harness_dir = pytest_harness_dir
         env_bundle = os.environ.get("FF_QEMU_BOOT_BUNDLE_DIR", "").strip()
@@ -292,10 +307,14 @@ class EspressifQemuSimRunner:
         if proc.stdout is None:
             return "", None
         deadline = time.monotonic() + self._timeout_s
+        pass_seen = False
         while (remaining := deadline - time.monotonic()) > 0:
-            raw = await asyncio.wait_for(
-                proc.stdout.read(_SERIAL_READ_CHUNK_BYTES), timeout=remaining
-            )
+            try:
+                raw = await asyncio.wait_for(
+                    proc.stdout.read(_SERIAL_READ_CHUNK_BYTES), timeout=remaining
+                )
+            except TimeoutError:
+                break
             if not raw:
                 break
             line_bytes, exceeded = _advance_line_length(line_bytes, raw)
@@ -311,7 +330,11 @@ class EspressifQemuSimRunner:
                 total_chars += len(keep)
             verdict = parse_qemu_serial_verdict("".join(chunks))
             if verdict is not None:
-                break
+                if verdict[0] == SimStatus.FAILED:
+                    break
+                if not pass_seen:
+                    pass_seen = True
+                    deadline = min(deadline, time.monotonic() + self._post_pass_settle_s)
         final_tail = decoder.decode(b"", final=True)
         if final_tail and total_chars < _MAX_SERIAL_TOTAL_CHARS:
             chunks.append(final_tail[: _MAX_SERIAL_TOTAL_CHARS - total_chars])

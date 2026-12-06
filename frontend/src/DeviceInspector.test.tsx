@@ -65,6 +65,7 @@ describe('DeviceInspector — Mode A (Triage & Bench)', () => {
         rssi: -64,
         free_heap: 131072,
         min_free_heap: 98304,
+        largest_free_block: 65536,
         boot_ok: false,
       },
       sub_versions: { stm32: '2.1.0', weights: 'v4' },
@@ -91,11 +92,34 @@ describe('DeviceInspector — Mode A (Triage & Bench)', () => {
     expect(screen.getByTestId('inspector-safe-mode-alert')).toHaveTextContent('ota_0')
     expect(screen.getByTestId('inspector-vitals')).toHaveTextContent('128.0 KiB')
     expect(screen.getByTestId('inspector-vitals')).toHaveTextContent('96.0 KiB')
+    expect(screen.getByTestId('inspector-vitals')).toHaveTextContent('64.0 KiB')
+    expect(screen.queryByTestId('inspector-dram-frag-warning')).toBeNull()
     expect(screen.getByTestId('inspector-vitals')).toHaveTextContent('-64 dBm')
     expect(screen.getByTestId('inspector-vitals')).toHaveTextContent('panic')
     expect(screen.getByTestId('inspector-vitals')).toHaveTextContent('panic ×3, brownout ×1 in 24 h')
     expect(screen.getByTestId('inspector-sub-versions')).toHaveTextContent('stm32:2.1.0')
     expect(screen.getByTestId('inspector-last-update')).toHaveTextContent('i2c_nack_0x44')
+  })
+
+  it('surfaces a DRAM fragmentation warning when largest_free_block collapses relative to free_heap', () => {
+    const fragmented = makeDevice({
+      health: {
+        at: '2026-11-20T11:59:45Z',
+        uptime_s: 3600,
+        rssi: -60,
+        free_heap: 131072,
+        min_free_heap: 98304,
+        largest_free_block: 16384,
+        boot_ok: true,
+      },
+    })
+
+    render(<DeviceInspector device={fragmented} now={NOW} />)
+    expect(screen.getByTestId('inspector-vitals')).toHaveTextContent('16.0 KiB')
+    const warning = screen.getByTestId('inspector-dram-frag-warning')
+    expect(warning).toHaveTextContent('CRITICAL DRAM fragmentation')
+    expect(warning).toHaveTextContent('16.0 KiB')
+    expect(warning).toHaveTextContent('13%')
   })
 
   it('dispatches flag updates, rollback confirmation, reboot, sparklines, and surfaces API/401 errors', async () => {

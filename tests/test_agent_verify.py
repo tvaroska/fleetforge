@@ -650,6 +650,7 @@ typedef mock_http_t *esp_http_client_handle_t;
 static void *esp_crt_bundle_attach = NULL;
 static portMUX_TYPE s_cancel_lock = 0;
 static volatile bool s_running = false;
+static volatile bool s_dock_staging = false;
 static char g_last_fail[64];
 static int g_finish_calls = 0;
 static int g_set_boot_calls = 0;

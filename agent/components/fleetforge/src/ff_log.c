@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_rom_crc.h"
 #include "esp_system.h"
@@ -72,6 +73,8 @@ static esp_mqtt_client_handle_t s_client;
 static char s_topic[96];
 static volatile bool s_connected;
 static TaskHandle_t s_task;
+static StaticTask_t s_log_tcb;
+static StackType_t *s_log_stack;
 static char s_payload[FF_LOG_PAYLOAD_MAX];
 
 static uint32_t rtc_crc(void)
@@ -345,10 +348,16 @@ void ff_log_session_up(esp_mqtt_client_handle_t client, const char *topic)
     strlcpy(s_topic, topic, sizeof(s_topic));
     s_connected = true;
     if (s_task == NULL) {
-        if (xTaskCreate(log_flush_task, "ff_log", FF_LOG_TASK_STACK, NULL, FF_LOG_TASK_PRIO,
-                        &s_task) != pdPASS) {
+        if (s_log_stack == NULL) {
+            s_log_stack = heap_caps_malloc(FF_LOG_TASK_STACK * sizeof(StackType_t),
+                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
+        if (s_log_stack != NULL) {
+            s_task = xTaskCreateStatic(log_flush_task, "ff_log", FF_LOG_TASK_STACK, NULL,
+                                       FF_LOG_TASK_PRIO, s_log_stack, &s_log_tcb);
+        }
+        if (s_task == NULL) {
             ESP_LOGE(TAG, "cannot start the log flush task");
-            s_task = NULL;
             return;
         }
     }

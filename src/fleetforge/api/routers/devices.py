@@ -135,6 +135,7 @@ def _health_snapshot(row: Device) -> HealthSnapshot | None:
         rssi=row.rssi,
         free_heap=row.free_heap,
         min_free_heap=row.min_free_heap,
+        largest_free_block=row.largest_free_block,
         boot_ok=row.boot_ok,
     )
 

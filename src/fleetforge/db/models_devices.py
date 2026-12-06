@@ -153,6 +153,7 @@ class Device(Base):
     rssi: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     free_heap: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     min_free_heap: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    largest_free_block: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     boot_ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     is_dev: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     stay_awake: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))

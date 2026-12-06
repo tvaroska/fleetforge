@@ -2,7 +2,7 @@
 
 import type { ReactNode } from 'react'
 import type { DeviceSummary } from './api'
-import { describeFaults, describeReset } from './deviceHealth'
+import { describeFaults, describeHeapFragmentation, describeReset } from './deviceHealth'
 import { formatAgo, formatBytes } from './format'
 
 const SPARK_BLOCKS = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'] as const
@@ -60,6 +60,7 @@ export function DeviceInspectorTriagePanel({
   const isSafeMode = Boolean(effectiveDevice?.safe_mode)
   const resetInfo = effectiveDevice ? describeReset(effectiveDevice.last_reset_reason) : null
   const faultsText = effectiveDevice ? describeFaults(effectiveDevice.fault_resets) : null
+  const fragWarning = effectiveDevice ? describeHeapFragmentation(effectiveDevice.health) : null
   const returnedToSlot = effectiveDevice?.deploy?.selftest?.returned_to ?? null
 
   return (
@@ -202,11 +203,26 @@ export function DeviceInspectorTriagePanel({
                 {effectiveDevice.health?.min_free_heap != null
                   ? formatBytes(effectiveDevice.health.min_free_heap)
                   : '—'}
+              </strong>{' '}
+              · Largest free block:{' '}
+              <strong className={fragWarning ? fragWarning.severity : undefined}>
+                {effectiveDevice.health?.largest_free_block != null
+                  ? formatBytes(effectiveDevice.health.largest_free_block)
+                  : '—'}
               </strong>
               {effectiveDevice.health?.rssi != null && (
                 <> · RSSI: {effectiveDevice.health.rssi} dBm</>
               )}
             </p>
+            {fragWarning !== null && (
+              <p
+                className={fragWarning.severity}
+                role={fragWarning.severity === 'bad' ? 'alert' : 'status'}
+                data-testid="inspector-dram-frag-warning"
+              >
+                <strong>{fragWarning.label}:</strong> {fragWarning.detail}
+              </p>
+            )}
             {resetInfo !== null && (
               <p>
                 Last reset:{' '}

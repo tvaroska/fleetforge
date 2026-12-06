@@ -474,8 +474,12 @@ class TestFfOta:
     def test_a_fresh_transaction_resets_the_handshake(self) -> None:
         start = _function_body(_ota(), "ff_ota_start")
         enter = start.index("portENTER_CRITICAL(&s_cancel_lock)")
-        assert start.index("strlcpy(s_running_cmd_id") < enter
-        assert enter < start.index("s_cancel = false;") < start.index("s_running = true")
+        assert (
+            enter
+            < start.index("strlcpy(s_running_cmd_id")
+            < start.index("s_cancel = false;")
+            < start.index("s_running = true")
+        )
 
 
 class TestCapabilities:

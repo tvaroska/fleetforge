@@ -273,7 +273,7 @@ by subtype through the partition table, never by a hardcoded offset.
 ### `up/hb` — heartbeat
 
 ```json
-{"fw_version":"1.4.2","uptime_s":81234,"rssi":-61,"free_heap":142000,"min_free_heap":98000,"boot_ok":true}
+{"fw_version":"1.4.2","uptime_s":81234,"rssi":-61,"free_heap":142000,"min_free_heap":98000,"largest_free_block":65536,"boot_ok":true}
 ```
 
 `min_free_heap` is the lowest free heap since this boot, in bytes
@@ -281,6 +281,13 @@ by subtype through the partition table, never by a hardcoded offset.
 falling across heartbeats is the leak a board shows before it resets. It is additive under
 *Evolution rules*, rule 2, and `proto` stays `1`. It is absent from agents that predate it,
 and the server treats absent and `null` alike.
+
+`largest_free_block` is the largest contiguous free block of byte-addressable internal DRAM in bytes
+(`heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)`), beside `free_heap` and
+`min_free_heap`. A healthy `free_heap` paired with a small `largest_free_block` indicates
+DRAM fragmentation that can cause TLS handshakes or OTA allocations to fail even when total
+free heap looks ample. It is additive under *Evolution rules*, rule 2, and `proto` stays `1`.
+It is absent from agents before 0.8.0, and the server treats absent and `null` alike.
 
 Interval from `dn/cfg`; defaults in [prd.md](prd.md) → *Requirements & targets → Timing*.
 A sleepy device sends one per wake.

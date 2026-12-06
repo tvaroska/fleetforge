@@ -43,6 +43,9 @@ ARG FF_ROLLBACK_TEST=0
 # CMakeLists.txt. It renames itself to <version>-bltest / -hangtest and, like -rbtest, is
 # an ARTIFACT only: `just agent-publish` refuses it.
 ARG FF_FAULT_TEST=
+# OFF unless explicitly asked for. `=1` appends agent/sdkconfig.debug (heap poisoning +
+# stack canaries, M2 F-4) for debug and QEMU R9 simulation runs only.
+ARG FF_DEBUG_CHECKS=0
 ARG FF_OTA_PRODUCTION_BUILD=0
 ARG FF_OTA_SIGNING_PUBKEY_PRIMARY_PEM=""
 ARG FF_OTA_SIGNING_PUBKEY_SECONDARY_PEM=""
@@ -60,10 +63,15 @@ RUN . $IDF_PATH/export.sh \
       && printf '%s\n' "${FF_OTA_SIGNING_PUBKEY_SECONDARY_PEM}" > /tmp/ff_ota_keys/secondary.pem \
       && KEY_CMAKE_ARGS+=(-DFF_OTA_SIGNING_PUBKEY_PRIMARY_FILE=/tmp/ff_ota_keys/primary.pem -DFF_OTA_SIGNING_PUBKEY_SECONDARY_FILE=/tmp/ff_ota_keys/secondary.pem); \
     fi \
+ && SDKCONFIG_FILES="sdkconfig.defaults;sdkconfig.defaults.${IDF_TARGET}" \
+ && if [[ "${FF_DEBUG_CHECKS}" == "1" ]]; then \
+      SDKCONFIG_FILES="${SDKCONFIG_FILES};sdkconfig.debug"; \
+    fi \
  && idf.py -B build -DIDF_TARGET=${IDF_TARGET} \
-      -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.${IDF_TARGET}" \
+      -DSDKCONFIG_DEFAULTS="${SDKCONFIG_FILES}" \
       -DFF_ROLLBACK_TEST=${FF_ROLLBACK_TEST} \
       -DFF_FAULT_TEST=${FF_FAULT_TEST} \
+      -DFF_DEBUG_CHECKS=${FF_DEBUG_CHECKS} \
       -DFF_OTA_PRODUCTION_BUILD=${FF_OTA_PRODUCTION_BUILD} \
       "${KEY_CMAKE_ARGS[@]}" \
       build \

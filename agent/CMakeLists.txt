@@ -71,6 +71,16 @@ if(DEFINED FF_FAULT_TEST AND NOT FF_FAULT_TEST STREQUAL "")
         "a serially flashed fault image has no rollback armed.")
 endif()
 
+if(DEFINED FF_DEBUG_CHECKS AND NOT FF_DEBUG_CHECKS STREQUAL "" AND NOT FF_DEBUG_CHECKS STREQUAL "0")
+    if(NOT FF_DEBUG_CHECKS STREQUAL "1")
+        message(FATAL_ERROR
+            "FF_DEBUG_CHECKS must be '0' or '1', got '${FF_DEBUG_CHECKS}'")
+    endif()
+    message(WARNING
+        "FF_DEBUG_CHECKS=1: enabling sdkconfig.debug heap poisoning and stack canaries "
+        "for debug/QEMU simulation only.")
+endif()
+
 if(FF_OTA_PRODUCTION_BUILD)
     message(STATUS "FF_OTA_PRODUCTION_BUILD is ON: enforcing non-dev ECDSA P-256 signing ring")
 endif()

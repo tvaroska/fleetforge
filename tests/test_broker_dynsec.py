@@ -375,6 +375,7 @@ async def test_enroll_device_upsert_resets_transient_health_and_cfg_columns() ->
         "rssi = %(",
         "free_heap = %(",
         "min_free_heap = %(",
+        "largest_free_block = %(",
         "boot_ok = %(",
         "secrets_rev = %(",
         "stay_awake = %(",

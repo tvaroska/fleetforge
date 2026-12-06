@@ -410,12 +410,19 @@ async def test_migration_upgrade_downgrade_with_populated_rows(engine: AsyncEngi
                     await conn.execute(
                         text(
                             "INSERT INTO deploy_policies (project_id, name, match_mode, match_ref, "
-                            "ring_group_ids) VALUES (:pid, 'canary-first', 'branch', 'main', "
-                            "ARRAY[:gid]::uuid[]) RETURNING id"
+                            "ring_group_ids, min_largest_free_block_bytes) VALUES (:pid, "
+                            "'canary-first', 'branch', 'main', ARRAY[:gid]::uuid[], 40960) "
+                            "RETURNING id"
                         ),
                         {"pid": project_id, "gid": group_id},
                     )
                 ).scalar_one()
+                await conn.execute(
+                    text(
+                        "UPDATE devices SET largest_free_block = 65536 "
+                        "WHERE device_id = 'a4cf12b3de01'"
+                    )
+                )
                 await conn.execute(
                     text(
                         "INSERT INTO deploy_policy_runs (policy_id, version) VALUES (:pol, '1.0.0')"
@@ -540,11 +547,11 @@ async def test_the_device_health_columns_are_nullable_with_no_default(
                 "SELECT column_name, is_nullable, column_default FROM information_schema.columns "
                 "WHERE table_schema = 'public' AND table_name = 'devices' AND column_name IN "
                 "('last_reset_reason', 'health_at', 'uptime_s', 'rssi', 'free_heap', "
-                "'min_free_heap', 'boot_ok')"
+                "'min_free_heap', 'largest_free_block', 'boot_ok')"
             )
         )
     ).all()
-    assert len(rows) == 7
+    assert len(rows) == 8
     assert {(row[1], row[2]) for row in rows} == {("YES", None)}
 
 

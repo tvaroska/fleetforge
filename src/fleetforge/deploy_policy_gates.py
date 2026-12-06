@@ -100,6 +100,7 @@ async def detect_ring_halt(
     snapshots: dict[str, DeploySnapshot],
     version: str,
     min_free_heap_bytes: int | None,
+    min_largest_free_block_bytes: int | None = None,
     historical_halts: dict[str, tuple[str, dt.datetime]] | None = None,
     artifact_created_at: dt.datetime | None = None,
     resumed_at: dt.datetime | None = None,
@@ -146,6 +147,15 @@ async def detect_ring_halt(
                 return (
                     f"ring {ring_idx} halted: device {dev.device_id} free_heap "
                     f"{dev.free_heap} < {min_free_heap_bytes} bytes"
+                )
+            if (
+                min_largest_free_block_bytes is not None
+                and dev.largest_free_block is not None
+                and dev.largest_free_block < min_largest_free_block_bytes
+            ):
+                return (
+                    f"ring {ring_idx} halted: device {dev.device_id} largest_free_block "
+                    f"{dev.largest_free_block} < {min_largest_free_block_bytes} bytes"
                 )
             fault_since: dt.datetime | None = None
             if snap is not None and snap.artifact_version == version:

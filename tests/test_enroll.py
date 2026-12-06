@@ -602,7 +602,8 @@ async def test_re_enrollment_resets_stale_runtime_health_and_cfg_state(
         engine,
         "UPDATE devices SET decommissioned_at = now(), is_dev = true, stay_awake = true, "
         "secrets_rev = 7, last_reset_reason = 'panic', health_at = now(), uptime_s = 900, "
-        "rssi = -55, free_heap = 120000, min_free_heap = 80000, boot_ok = true "
+        "rssi = -55, free_heap = 120000, min_free_heap = 80000, largest_free_block = 49152, "
+        "boot_ok = true "
         "WHERE device_id = :d",
         d=device_id,
     )
@@ -624,6 +625,7 @@ async def test_re_enrollment_resets_stale_runtime_health_and_cfg_state(
     assert device.rssi is None
     assert device.free_heap is None
     assert device.min_free_heap is None
+    assert device.largest_free_block is None
     assert device.boot_ok is None
 
 
