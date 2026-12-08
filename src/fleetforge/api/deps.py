@@ -266,6 +266,7 @@ def deploy_config_gaps(settings: Settings) -> list[str]:
     and a probe that dials GCS every 30 s would be an outage amplifier.
     """
     from fleetforge.storage.factory import object_store_configured
+    from fleetforge.surfaces import surface_memory_budget_gap
 
     gaps: list[str] = []
     if not object_store_configured(settings):
@@ -276,6 +277,9 @@ def deploy_config_gaps(settings: Settings) -> list[str]:
         gaps.append("PUBLIC_BASE_URL")
     if not mqtt_command_configured(settings):
         gaps.append("MQTT_COMMAND_USERNAME/_PASSWORD")
+    mem_gap = surface_memory_budget_gap(settings)
+    if mem_gap is not None:
+        gaps.append(mem_gap)
     return gaps
 
 

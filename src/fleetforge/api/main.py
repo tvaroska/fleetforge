@@ -63,6 +63,7 @@ from fleetforge.db.base import get_sessionmaker
 from fleetforge.firmware import DEFAULT_INDEX_KEY, CatalogCache
 from fleetforge.storage import SignedUrlCache
 from fleetforge.storage.factory import object_store_configured
+from fleetforge.surfaces import surface_memory_budget_gap
 
 logger = logging.getLogger(__name__)
 
@@ -229,6 +230,10 @@ def _log_startup_warnings(settings: Settings | None) -> None:
             "built-in R6 development public key ring. Mint a production key pair with "
             "`just signing-key keygen` and configure ARTIFACT_SIGNING_PUBLIC_KEYS.",
         ),
+        (
+            surface_memory_budget_gap(settings) is not None,
+            surface_memory_budget_gap(settings) or "",
+        ),
     )
     for should_warn, message in checks:
         if should_warn:
@@ -293,6 +298,10 @@ def create_app(
     _log_startup_warnings(settings)
     for router in _ROUTERS:
         app.include_router(router)
+    if settings is not None and settings.ff_surfaces_enabled:
+        from fleetforge.api.routers import surfaces as surfaces_router
+
+        app.include_router(surfaces_router.router)
     _register_health_routes(app)
     return app
 

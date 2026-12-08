@@ -174,6 +174,14 @@ those arenas inside the 256 MiB API cgroup limit after login/enrollment bursts, 
 `MALLOC_MMAP_THRESHOLD_=131072`, and `MALLOC_TRIM_THRESHOLD_=131072` so large Argon2 buffers
 are allocated via `mmap` and returned to the kernel immediately on free.
 
+**Opt-in HTTP Surface Plane memory floor (`UI-3`):** `FF_SURFACES_ENABLED` defaults to `false`,
+keeping the `fleetforge-api` pod at 256 MiB with zero `/surface*` routes or schema queries.
+When `FF_SURFACES_ENABLED=true`, raise the `fleetforge-api` container memory limit above
+256 MiB (`>= 384 MiB`, e.g. `FF_API_MEMORY_LIMIT=384M` in Compose or `limits.memory: 384Mi`
+in Kubernetes); `/v1/readyz` refuses readiness if `FF_SURFACES_ENABLED=true` runs inside a
+`<= 256 MiB` cgroup limit. Request bodies on `/surface` PUT and `/surface/actions` POST are
+stream-capped at 64 KiB and 16 KiB respectively (`HTTP 413`).
+
 ### Prod Host (2026-09-09, Before R0-infra-4)
 
 VM `main`, `e2-medium` (2 vCPU / 4 GB), zone `us-central1-c`, kernel 6.1, Debian 12.

@@ -40,6 +40,9 @@ from fleetforge.db.models_rollouts import DeployPolicy as DeployPolicy
 from fleetforge.db.models_rollouts import DeployPolicyRun as DeployPolicyRun
 from fleetforge.db.models_rollouts import DeployState as DeployState
 from fleetforge.db.models_rollouts import ProjectRollout as ProjectRollout
+from fleetforge.db.models_surfaces import DeviceSurface as DeviceSurface
+from fleetforge.db.models_surfaces import SurfaceAction as SurfaceAction
+from fleetforge.db.models_surfaces import SurfaceIdem as SurfaceIdem
 
 __all__ = [
     "DEFAULT_PROJECT_ID",
@@ -68,6 +71,7 @@ __all__ = [
     "DeviceLog",
     "DeviceMetric",
     "DeviceProgress",
+    "DeviceSurface",
     "DeviceTelemetry",
     "EnrollmentToken",
     "GatewayRelayState",
@@ -80,6 +84,8 @@ __all__ = [
     "ProjectRole",
     "ProjectRollout",
     "ProjectSecret",
+    "SurfaceAction",
+    "SurfaceIdem",
     "TimestampTZ",
     "User",
 ]

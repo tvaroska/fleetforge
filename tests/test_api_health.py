@@ -186,6 +186,59 @@ async def test_openapi_is_versioned(app_no_db: FastAPI) -> None:
     paths = response.json()["paths"]
     assert paths
     assert all(path.startswith("/v1") for path in paths), sorted(paths)
+    assert not any("/surface" in path for path in paths), sorted(paths)
+
+
+async def test_readyz_enforces_memory_floor_when_surfaces_enabled(
+    app_with_db: FastAPI,
+    tmp_path: Any,
+) -> None:
+    """UI-3: `FF_SURFACES_ENABLED=true` refuses readiness inside a <=256 MiB memory budget."""
+    from pathlib import Path
+
+    from fleetforge.surfaces import read_cgroup_memory_limit_bytes, surface_memory_budget_gap
+
+    # Disabled default ignores 256 MiB limit.
+    disabled_256 = deployable_settings(ff_surfaces_enabled=False, api_memory_limit_mib=256)
+    app_with_db.dependency_overrides[get_settings] = lambda: disabled_256
+    async with client_for(app_with_db) as client:
+        r_disabled = await client.get("/v1/readyz")
+    assert r_disabled.status_code == 200
+
+    # Enabled with 256 MiB returns 503 naming the memory floor.
+    enabled_256 = deployable_settings(ff_surfaces_enabled=True, api_memory_limit_mib=256)
+    app_with_db.dependency_overrides[get_settings] = lambda: enabled_256
+    async with client_for(app_with_db) as client:
+        r_low = await client.get("/v1/readyz")
+    assert r_low.status_code == 503
+    assert any("256 MiB" in item for item in r_low.json()["missing"])
+
+    # Enabled with 384 MiB passes readiness.
+    enabled_384 = deployable_settings(ff_surfaces_enabled=True, api_memory_limit_mib=384)
+    app_with_db.dependency_overrides[get_settings] = lambda: enabled_384
+    async with client_for(app_with_db) as client:
+        r_ok = await client.get("/v1/readyz")
+    assert r_ok.status_code == 200
+
+    # Cgroup v2 parsing handles finite limit vs `max`.
+    v2_file = Path(tmp_path) / "memory.max"
+    v2_file.write_text("268435456\n", encoding="ascii")
+    detected = read_cgroup_memory_limit_bytes(v2_path=v2_file, v1_path=Path(tmp_path) / "absent")
+    assert detected == 268_435_456
+    assert surface_memory_budget_gap(
+        deployable_settings(ff_surfaces_enabled=True),
+        cgroup_limit_bytes=detected,
+    )
+    v2_file.write_text("max\n", encoding="ascii")
+    assert (
+        read_cgroup_memory_limit_bytes(v2_path=v2_file, v1_path=Path(tmp_path) / "absent") is None
+    )
+
+    compose_text = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "FF_SURFACES_ENABLED: ${FF_SURFACES_ENABLED:-false}" in compose_text
+    assert "memory: ${FF_API_MEMORY_LIMIT:-256M}" in compose_text
 
 
 async def test_lifespan_with_settings_starts_and_dispatches_device_events(

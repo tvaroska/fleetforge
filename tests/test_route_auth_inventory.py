@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.dependencies.models import Dependant
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
@@ -50,7 +50,7 @@ PUBLIC_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         ("GET", "/v1/healthz"),
         ("GET", "/v1/readyz"),
         ("POST", "/v1/enroll"),
-        ("POST", "/v1/progress"),
+        ("POST", "/v1/device-progress"),
         ("GET", "/v1/artifact/{sha256}/bin"),
         ("POST", "/v1/auth/login"),
         ("POST", "/v1/auth/firebase"),
@@ -61,8 +61,9 @@ PUBLIC_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
 # Device-authenticated routes using per-device Basic auth (`device_id:mqtt_password`).
 DEVICE_BASIC_AUTH_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
     {
-        ("GET", "/v1/devices/{device_id}/secrets"),
-        ("GET", "/v1/devices/{device_id}/relay-sync"),
+        ("GET", "/v1/device-secrets"),
+        ("PUT", "/v1/devices/{gateway_id}/relay"),
+        ("POST", "/v1/devices/{gateway_id}/relay-sync"),
     }
 )
 
@@ -78,14 +79,20 @@ def _iter_dependant_calls(dep: Dependant) -> Iterable[object]:
         yield from _iter_dependant_calls(child)
 
 
-def find_unprotected_routes(app: FastAPI) -> list[tuple[str, str]]:
+def _iter_api_routes(app: FastAPI) -> Iterable[APIRoute]:
+    for route_ctx in iter_route_contexts(app.routes):
+        if isinstance(route_ctx.route, APIRoute):
+            yield route_ctx.route
+
+
+def find_unprotected_routes(app: FastAPI, *, min_checked: int = 0) -> list[tuple[str, str]]:
     """Return `(method, path)` pairs lacking admin auth outside the explicit public allowlists."""
     offenders: list[tuple[str, str]] = []
-    for route in app.routes:
-        if not isinstance(route, APIRoute):
-            continue
+    checked = 0
+    for route in _iter_api_routes(app):
         if route.path in _FASTAPI_BUILTINS:
             continue
+        checked += 1
         calls = set(_iter_dependant_calls(route.dependant))
         has_admin = require_admin in calls or require_unpinned_admin in calls
         for method in sorted(route.methods or ()):
@@ -95,6 +102,9 @@ def find_unprotected_routes(app: FastAPI) -> list[tuple[str, str]]:
             if has_admin or key in PUBLIC_ALLOWLIST or key in DEVICE_BASIC_AUTH_ALLOWLIST:
                 continue
             offenders.append(key)
+    assert checked >= min_checked, (
+        f"auth inventory inspected only {checked} routes (expected >= {min_checked})"
+    )
     return offenders
 
 
@@ -102,7 +112,7 @@ def find_unprotected_routes(app: FastAPI) -> list[tuple[str, str]]:
 def test_every_route_outside_public_allowlist_requires_admin_auth() -> None:
     """T-15: no FastAPI route can silently ship without `require_admin` or an explicit allowlist."""
     app = create_app()
-    offenders = find_unprotected_routes(app)
+    offenders = find_unprotected_routes(app, min_checked=70)
     assert offenders == [], f"unprotected API routes outside allowlist: {offenders}"
 
 

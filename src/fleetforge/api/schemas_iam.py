@@ -17,7 +17,7 @@ LOGIN_IDENTIFIER_PATTERN = (
     r"^([a-z0-9][a-z0-9._-]{1,31}|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})$"
 )
 PROJECT_SLUG_PATTERN = r"^[a-z0-9][a-z0-9-]{0,31}$"
-AllowedScope = Literal["admin", "read", "write:artifacts", "deploy", "enroll"]
+AllowedScope = Literal["admin", "read", "write:artifacts", "deploy", "enroll", "ui:write"]
 
 
 class LoginRequest(BaseModel):
@@ -120,6 +120,12 @@ class AdminTokenCreate(BaseModel):
     project: str | None = Field(default=None, pattern=PROJECT_SLUG_PATTERN)
     scopes: list[AllowedScope] = Field(default_factory=_default_scopes, min_length=1, max_length=8)
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+
+    @model_validator(mode="after")
+    def _ui_write_requires_project(self) -> Self:
+        if "ui:write" in self.scopes and "admin" not in self.scopes and self.project is None:
+            raise ValueError("ui:write tokens must be pinned to a project")
+        return self
 
 
 class AdminTokenIssued(BaseModel):

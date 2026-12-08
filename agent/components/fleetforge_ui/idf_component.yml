@@ -1,0 +1,10 @@
+# Opt-in MicroSurface v1 C11 client component (UI-4).
+description: "Opt-in MicroSurface v1 zero-alloc C11 JSON parser and HTTPS ETag/action client for Fleetforge display firmware"
+license: "MIT"
+targets:
+  - esp32
+  - esp32s3
+  - esp32c3
+  - esp32c6
+dependencies:
+  idf: ">=5.5"

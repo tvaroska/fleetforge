@@ -339,6 +339,15 @@ class Settings(BaseSettings):
     # for the external `sim_worker` (`A-28`).
     auto_queue_simulation: bool = False
 
+    # Opt-in HTTP MicroSurface v1 UI plane (`UI-1`, `UI-3`). Off by default so core OTA
+    # deployments expose zero `/surface*` routes or schema queries.
+    ff_surfaces_enabled: bool = False
+    surface_put_max_bytes: int = Field(default=65_536, ge=1024, le=1_048_576)
+    surface_action_max_bytes: int = Field(default=16_384, ge=512, le=262_144)
+    # Optional explicit container memory limit override (MiB) used when checking the
+    # `> 256 MiB` floor for `FF_SURFACES_ENABLED=true`; defaults to cgroup detection.
+    api_memory_limit_mib: int | None = Field(default=None, ge=1)
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

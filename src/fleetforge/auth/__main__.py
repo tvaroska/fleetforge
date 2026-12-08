@@ -254,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
         "--scope",
         dest="scopes",
         action="append",
-        choices=["admin", "read", "write:artifacts", "deploy", "enroll"],
+        choices=["admin", "read", "write:artifacts", "deploy", "enroll", "ui:write"],
         help="token scope (repeatable; defaults to admin)",
     )
     token_parser.add_argument("--subject", default="admin", help="token subject")
@@ -359,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "issue-token":
         scopes = args.scopes or ["admin"]
+        if "ui:write" in scopes and "admin" not in scopes and not args.project:
+            raise SystemExit("ui:write tokens must be pinned with --project <slug>")
         token = asyncio.run(
             _issue_token_db(
                 name=args.name,

@@ -85,5 +85,8 @@ if(FF_OTA_PRODUCTION_BUILD)
     message(STATUS "FF_OTA_PRODUCTION_BUILD is ON: enforcing non-dev ECDSA P-256 signing ring")
 endif()
 
+# Keep opt-in MicroSurface UI component out of stock OTA agent builds (`UI-4`).
+set(EXCLUDE_COMPONENTS "fleetforge_ui")
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(fleetforge-agent)

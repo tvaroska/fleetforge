@@ -4,7 +4,7 @@ export type Health = { status: string; version: string; commit: string; built_at
 export type AdminTokenCreate = {
   name: string
   project?: string | null
-  scopes?: ('admin' | 'read' | 'write:artifacts' | 'deploy' | 'enroll')[]
+  scopes?: ('admin' | 'read' | 'write:artifacts' | 'deploy' | 'enroll' | 'ui:write')[]
   expires_in_days?: number | null
 }
 export type AdminTokenIssued = {

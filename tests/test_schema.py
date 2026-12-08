@@ -42,6 +42,7 @@ EXPECTED_TABLES = {
     "device_logs",
     "device_metrics",
     "device_progress",
+    "device_surfaces",
     "device_telemetry",
     "devices",
     "enrollment_tokens",
@@ -51,6 +52,8 @@ EXPECTED_TABLES = {
     "project_rollouts",
     "project_secrets",
     "projects",
+    "surface_actions",
+    "surface_idem",
     "users",
 }
 
@@ -451,6 +454,36 @@ async def test_migration_upgrade_downgrade_with_populated_rows(engine: AsyncEngi
                     ),
                     {"sha_a": sha_a, "sha_b": sha_b, "patch": sha_patch},
                 )
+                await conn.execute(
+                    text(
+                        "INSERT INTO device_surfaces (device_id, project_id, gen, etag, title, "
+                        "refresh_s, ui_readonly, payload, source_protocol) "
+                        "VALUES ('a4cf12b3de01', :pid, 1, :etag, 'Rover UI', 300, false, "
+                        "CAST(:payload AS jsonb), 'micro_surface')"
+                    ),
+                    {
+                        "pid": project_id,
+                        "etag": sha_a,
+                        "payload": '{"v":1,"title":"Rover UI","blocks":[]}',
+                    },
+                )
+                action_id = (
+                    await conn.execute(
+                        text(
+                            "INSERT INTO surface_actions (device_id, project_id, idem_key, gen, "
+                            "verb, target) VALUES ('a4cf12b3de01', :pid, 'idem-001', 1, "
+                            "'refresh', '') RETURNING id"
+                        ),
+                        {"pid": project_id},
+                    )
+                ).scalar_one()
+                await conn.execute(
+                    text(
+                        "INSERT INTO surface_idem (device_id, idem_key, action_id, gen, verb, "
+                        "target) VALUES ('a4cf12b3de01', 'idem-001', :aid, 1, 'refresh', '')"
+                    ),
+                    {"aid": action_id},
+                )
 
             # Downgrade all the way back to 0010 with every table populated, then verify all 9
             # pre-0011 seeded tables survived intact.
@@ -476,6 +509,53 @@ async def test_migration_upgrade_downgrade_with_populated_rows(engine: AsyncEngi
             await run_alembic(url, "upgrade", "head")
             await run_alembic_check(url)
             assert await _tables_in(url) == EXPECTED_TABLES
+
+            # Verify 0023 indexes and `ON DELETE CASCADE` on `devices` -> surface tables.
+            async with db_engine.begin() as conn:
+                idx_names = {
+                    row[0]
+                    for row in await conn.execute(
+                        text(
+                            "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' "
+                            "AND tablename IN ('surface_actions', 'surface_idem')"
+                        )
+                    )
+                }
+                assert "ix_surface_idem_action_id" in idx_names
+                assert "ix_surface_actions_acked_created" in idx_names
+                await conn.execute(
+                    text(
+                        "INSERT INTO device_surfaces (device_id, project_id, gen, etag, title, "
+                        "refresh_s, ui_readonly, payload, source_protocol) "
+                        "VALUES ('a4cf12b3de01', :pid, 1, :etag, 'Cascade UI', 300, false, "
+                        "CAST(:payload AS jsonb), 'micro_surface')"
+                    ),
+                    {
+                        "pid": project_id,
+                        "etag": sha_a,
+                        "payload": '{"v":1,"title":"Cascade UI","blocks":[]}',
+                    },
+                )
+                act_id = (
+                    await conn.execute(
+                        text(
+                            "INSERT INTO surface_actions (device_id, project_id, idem_key, gen, "
+                            "verb, target) VALUES ('a4cf12b3de01', :pid, 'casc-1', 1, "
+                            "'refresh', '') RETURNING id"
+                        ),
+                        {"pid": project_id},
+                    )
+                ).scalar_one()
+                await conn.execute(
+                    text(
+                        "INSERT INTO surface_idem (device_id, idem_key, action_id, gen, verb, "
+                        "target) VALUES ('a4cf12b3de01', 'casc-1', :aid, 1, 'refresh', '')"
+                    ),
+                    {"aid": act_id},
+                )
+                await conn.execute(text("DELETE FROM devices WHERE device_id = 'a4cf12b3de01'"))
+                for tbl in ("device_surfaces", "surface_actions", "surface_idem"):
+                    assert await conn.scalar(text(f"SELECT count(*) FROM {tbl}")) == 0  # noqa: S608
         finally:
             await db_engine.dispose()
     finally:

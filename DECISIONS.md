@@ -23,7 +23,13 @@ Append new decisions newest-first below. Keep this root file under `25 KB` (`< 1
 
 ---
 
-## 2. Recent Architectural Decisions (2026-10)
+## 2. Recent Architectural Decisions (2026-10–12)
+
+### 2026-12-08 — `v0.11.0` Opt-In HTTP Surface Plane (`MicroSurface v1`), A2UI `v0.8`/`v1.0` Translator & C11 `fleetforge_ui`
+
+- **Context:** Operators and external AI agents need to push compact dashboards, checklists, and read-only Ops views to constrained e-ink/LCD displays and browser kiosks without altering the `proto: 1` MQTT OTA contract (`spec/device-protocol.md`), polluting `deploy_events`, or bloating stock OTA/drone firmware and core `256 MiB` OTA-only API pods.
+- **Decision:** Add a feature-flagged HTTP-only plane (`FF_SURFACES_ENABLED=false` default) mounted lazily in `api/main.py` behind a `SurfaceStore` Port (`surface_store.py`, `PostgresSurfaceStore` + `MemorySurfaceStore`) and migration `0023_micro_surface.py` (`device_surfaces`, `surface_actions`, `surface_idem`). Enforce a strict auth split: project-pinned `ffa_...` tokens with `ui:write` (excluded from `READ_SCOPES`) publish/drain surfaces (`PUT /surface`, `GET /surface/inbox`, `POST /surface/inbox/ack`), per-device HTTP Basic auth (`authenticate_device_basic`) reads surfaces and submits idempotent actions (`GET /surface`, `POST /surface/actions`), and Ops Kiosk (`GET /surface/view`) renders zero-JS HTML-escaped inline-SVG pages under strict CSP behind `ff_session` `SameSite=Strict` cookies or `read`-scoped tokens. Visual-content SHA-256 `ETag` keeps `gen` stable on unchanged `PUT`; `surface_idem` is checked before `ui_readonly` and `gen` (`409` guard) so device retries across `gen` bumps deduplicate cleanly (`200`). Pure `a2ui_micro.py` + `a2ui_bindings.py` normalize A2UI `v0.8`/`v1.0` with `FoldASCII` and bounded DAG traversal. Enabling `FF_SURFACES_ENABLED=true` requires API container memory `> 256 MiB` (`readyz` fail-closed) and enforces streaming `64 KiB` PUT / `16 KiB` action `MaxBytes` caps (`413`). Device-side parsing and ETag/retry HTTP logic live in standalone opt-in C11 component `agent/components/fleetforge_ui/` (`EXCLUDE_COMPONENTS` in `agent/CMakeLists.txt`), verified under host-`gcc` `-Os`/`-O0` `-Wframe-larger-than=1024` and ASan/UBSan (`tests/test_agent_ui_c11.py`).
+- **Details:** `alembic/versions/0023_micro_surface.py`, `src/fleetforge/surfaces.py`, `src/fleetforge/surface_store.py`, `src/fleetforge/a2ui_micro.py`, `src/fleetforge/surface_kiosk.py`, `src/fleetforge/api/routers/surfaces.py`, `agent/components/fleetforge_ui/`, `tests/test_surfaces_api.py`, `tests/test_a2ui_translate.py`, `tests/test_agent_ui_c11.py`.
 
 ### 2026-11-19 — `V3` Robotic Swarm Hierarchy & Binary Delta OTA: UGV edge-relay artifact cache (`parent_device_id`), per-link airtime caps, and `ffdelta-v1` patches
 
