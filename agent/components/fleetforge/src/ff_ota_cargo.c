@@ -15,6 +15,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
+#include "esp_timer.h"
 #include "ff_mqtt_internal.h"
 #include "ff_txn.h"
 #include "freertos/FreeRTOS.h"
@@ -128,11 +129,18 @@ void run_cargo_ota(const ff_ota_cmd_t *cmd)
 
     size_t total = 0;
     bool download_failed = false;
+    bool stalled = false;
+    bool size_exceeded = false;
     bool cancelled = false;
     int retry_attempt = 0;
+    int64_t last_progress_us = esp_timer_get_time();
     for (;;) {
         if (cancel_requested()) {
             cancelled = true;
+            break;
+        }
+        if ((esp_timer_get_time() - last_progress_us) > (int64_t)OTA_STALL_MS * 1000LL) {
+            stalled = true;
             break;
         }
         int r = esp_http_client_read(client, (char *)buf, OTA_READBACK_CHUNK);
@@ -140,6 +148,10 @@ void run_cargo_ota(const ff_ota_cmd_t *cmd)
             break;
         }
         if (r <= 0) {
+            if ((esp_timer_get_time() - last_progress_us) > (int64_t)OTA_STALL_MS * 1000LL) {
+                stalled = true;
+                break;
+            }
             if (retry_attempt >= OTA_MAX_RETRIES) {
                 download_failed = true;
                 break;
@@ -152,6 +164,10 @@ void run_cargo_ota(const ff_ota_cmd_t *cmd)
             vTaskDelay(pdMS_TO_TICKS(delay_ms));
             if (cancel_requested()) {
                 cancelled = true;
+                break;
+            }
+            if ((esp_timer_get_time() - last_progress_us) > (int64_t)OTA_STALL_MS * 1000LL) {
+                stalled = true;
                 break;
             }
             (void)esp_http_client_set_header(client, "Range", range_hdr);
@@ -172,12 +188,17 @@ void run_cargo_ota(const ff_ota_cmd_t *cmd)
             continue;
         }
         retry_attempt = 0;
+        if (cmd->size != 0 && (size_t)r > cmd->size - total) {
+            size_exceeded = true;
+            break;
+        }
         if (mbedtls_sha256_update(&sha, buf, (size_t)r) != 0 ||
             handler->write_cb(total, buf, (size_t)r, handler->ctx) != ESP_OK) {
             download_failed = true;
             break;
         }
         total += (size_t)r;
+        last_progress_us = esp_timer_get_time();
     }
 
     esp_http_client_close(client);
@@ -191,6 +212,14 @@ void run_cargo_ota(const ff_ota_cmd_t *cmd)
 
     if (cancelled) {
         report_cancelled(cmd);
+        return;
+    }
+    if (stalled) {
+        fail(cmd, "download stalled");
+        return;
+    }
+    if (size_exceeded) {
+        fail(cmd, "size mismatch");
         return;
     }
     if (download_failed) {

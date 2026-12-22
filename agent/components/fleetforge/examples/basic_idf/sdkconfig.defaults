@@ -23,3 +23,7 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # or accepts an expired certificate.
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_MBEDTLS_HAVE_TIME_DATE=y
+# Release idle mbedTLS buffers and parsed certs between handshakes to curb internal DRAM fragmentation.
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y
+CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT=y

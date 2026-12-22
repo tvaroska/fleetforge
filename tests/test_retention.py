@@ -117,3 +117,77 @@ async def test_orphan_rows_survive_when_no_store_is_configured(
         await store.get(blob_key(sha_prune))
     with pytest.raises(ObjectNotFound):
         await store.get(blob_key(sha_delta_orphan))
+
+
+async def test_retention_sweep_prunes_acked_surface_actions_and_expired_surface_idem(
+    engine: AsyncEngine, clean_tables: None
+) -> None:
+    """FC-9: retention prunes acked `surface_actions` (>30d) and `surface_idem` (>7d) while keeping pending/fresh rows."""
+    _ = clean_tables
+    sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
+    now = dt.datetime.now(dt.UTC)
+    old_ack = now - dt.timedelta(days=45)
+    recent_ack = now - dt.timedelta(days=5)
+    old_idem = now - dt.timedelta(days=10)
+    fresh_idem = now - dt.timedelta(days=1)
+
+    async with sessionmaker() as session:
+        proj_id = await session.scalar(text("SELECT id FROM projects WHERE slug = 'default'"))
+        await session.execute(
+            text(
+                """
+                INSERT INTO devices (device_id, project_id, platform_type, link_type, power_class)
+                VALUES ('a4cf12b3de77', :pid, 'esp32s3', 'wifi', 'always_on')
+                """
+            ),
+            {"pid": proj_id},
+        )
+        # 1 old acked action (prune), 1 recent acked action (keep), 1 old unacked action (keep).
+        await session.execute(
+            text(
+                """
+                INSERT INTO surface_actions
+                    (id, device_id, project_id, idem_key, gen, verb, created_at, acked_at)
+                VALUES
+                    ('00000000-0000-4000-8000-000000000101', 'a4cf12b3de77', :pid, 'old-ack', 1, 'refresh', :old, :old),
+                    ('00000000-0000-4000-8000-000000000102', 'a4cf12b3de77', :pid, 'recent-ack', 1, 'refresh', :recent, :recent),
+                    ('00000000-0000-4000-8000-000000000103', 'a4cf12b3de77', :pid, 'old-unacked', 1, 'refresh', :old, NULL)
+                """
+            ),
+            {"pid": proj_id, "old": old_ack, "recent": recent_ack},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO surface_idem (device_id, idem_key, action_id, gen, verb, created_at)
+                VALUES
+                    ('a4cf12b3de77', 'old-ack', '00000000-0000-4000-8000-000000000101', 1, 'refresh', :old_idem),
+                    ('a4cf12b3de77', 'recent-ack', '00000000-0000-4000-8000-000000000102', 1, 'refresh', :fresh_idem)
+                """
+            ),
+            {"old_idem": old_idem, "fresh_idem": fresh_idem},
+        )
+        await session.commit()
+
+    async with sessionmaker() as session:
+        res = await retention.sweep(session, now=now)
+        await session.commit()
+
+    assert res.surface_idem == 1
+    assert res.surface_actions == 1
+
+    async with sessionmaker() as session:
+        remaining_actions = {
+            row[0]
+            for row in await session.execute(
+                text("SELECT idem_key FROM surface_actions WHERE device_id = 'a4cf12b3de77'")
+            )
+        }
+        remaining_idem = {
+            row[0]
+            for row in await session.execute(
+                text("SELECT idem_key FROM surface_idem WHERE device_id = 'a4cf12b3de77'")
+            )
+        }
+    assert remaining_actions == {"recent-ack", "old-unacked"}
+    assert remaining_idem == {"recent-ack"}

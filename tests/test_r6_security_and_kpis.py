@@ -162,6 +162,18 @@ class TestSigningAndKeyRotationPure:
         assert custom_pub in ring.public_keys_pem
         assert len(ring.public_keys_pem) == 3
 
+    def test_custom_signing_private_key_alone_never_appends_dev_public_key_ring(self) -> None:
+        """FC-5: setting ARTIFACT_SIGNING_KEY without ARTIFACT_SIGNING_PUBLIC_KEYS excludes dev keys."""
+        custom_priv, custom_pub = generate_keypair()
+        ring = SigningKeyRing.from_config(private_key=custom_priv, public_keys=None)
+        assert ring.can_sign is True
+        assert ring.uses_default_ring is False
+        assert ring.public_keys_pem == (custom_pub,)
+        sig_custom = ring.sign_digest(IMAGE_SHA256)
+        sig_dev = sign_digest(IMAGE_SHA256, DEFAULT_PRIMARY_PRIVATE_KEY_PEM)
+        assert ring.verify_digest(IMAGE_SHA256, sig_custom) is True
+        assert ring.verify_digest(IMAGE_SHA256, sig_dev) is False
+
     def test_cli_keygen_sign_and_verify_round_trip(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

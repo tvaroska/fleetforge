@@ -55,11 +55,9 @@ from .quickstart_verify import (
 )
 
 
-def phase_apply_waits(
-    run: Run, bundle_w: Path, version_w: str, version_b: str, slot_b: str, log_prev: Path
-) -> Path:
-    """`R5-test-1`: send `apply` into an unsafe window; the reboot must wait."""
-    run.say("\n== Phase 2f: apply into an unsafe window: the reboot must wait ==")
+def _boot_window_build(
+    run: Run, bundle_w: Path, version_w: str, slot_b: str, log_prev: Path
+) -> tuple[str, Path]:
     cmd_w, slot_w, _ = _upload_and_stage(run, version_w, bundle_w, log_prev, slot_b)
     time.sleep(1)
     run.say("  power-cycle: just agent-qemu-stop esp32; just lib-qemu")
@@ -100,11 +98,12 @@ def phase_apply_waits(
         f"fw_version {version_w} in {slot_w}, confirmed, detail 'selftest passed', capabilities "
         f"{capabilities}",
     )
+    return slot_w, log_w
 
-    cmd, slot, offset = _upload_and_stage(run, version_b, None, log_w, slot_w)
-    if slot != slot_b:
-        raise QuickstartError(f"B was staged into {slot}, not its own slot {slot_b}")
-    offset = wait_for_lines_impl(run, log_w, (r"window: unsafe at millis \d+",), 120, start=offset)
+
+def _send_deferred_apply_and_wait_unsafe(
+    run: Run, *, cmd: str, log_w: Path, offset: int, version_w: str
+) -> tuple[str, float]:
     status, body, _ = http(run, "POST", f"/v1/devices/{DEVICE_ID}/deploys/{cmd}/apply")
     t_apply = time.monotonic()
     if status != 202 or not isinstance(body, dict):
@@ -151,11 +150,16 @@ def phase_apply_waits(
         f"answered {result}; deploy awaiting_safe_window, detail {deploy.get('detail')!r}, "
         f"is_terminal False, fw_version {version_w}",
     )
+    return command_id, t_apply
+
+
+def _hold_until_safe_window_and_kill(
+    run: Run, *, cmd: str, command_id: str, log_w: Path, offset: int, t_apply: float
+) -> None:
     samples = 0
     text = log_w.read_text(errors="replace")
     while not re.search(r"window: safe at millis \d+", text[offset:]):
-        sample = device(run)
-        sampled = _deploy_of(sample)
+        sampled = _deploy_of(device(run))
         if sampled.get("cmd_id") != cmd or sampled.get("state") != "awaiting_safe_window":
             raise QuickstartError(
                 f"before the window opened the deploy moved to {sampled.get('state')}"
@@ -180,9 +184,7 @@ def phase_apply_waits(
         run, log_w, (rf"cmd_id={re.escape(cmd)} state=rebooting",), 10, start=offset, poll=0.1
     )
     land_by = time.monotonic() + 0.4
-    while time.monotonic() < land_by:
-        if "rebooting" in _step_states(_deploy_of(device(run))):
-            break
+    while time.monotonic() < land_by and "rebooting" not in _step_states(_deploy_of(device(run))):
         time.sleep(0.1)
     _kill_emulator(run)
     run.say(f"  kill  docker kill {QEMU_CONTAINER} inside the {COMMAND_REBOOT_DRAIN_MS} ms drain")
@@ -202,6 +204,10 @@ def phase_apply_waits(
                 "esp_restart limit, not an agent defect; rerun"
             )
 
+
+def _verify_return_to_build_b(
+    run: Run, *, cmd: str, command_id: str, version_b: str, slot_b: str
+) -> Path:
     log_back = start_qemu(run, fresh=False, log_name="qemu-W-B.log")
     wait_for_lines_impl(
         run,
@@ -259,3 +265,24 @@ def phase_apply_waits(
         f"{version_b}, steps {steps}, command result still {final}",
     )
     return log_back
+
+
+def phase_apply_waits(
+    run: Run, bundle_w: Path, version_w: str, version_b: str, slot_b: str, log_prev: Path
+) -> Path:
+    """`R5-test-1`: send `apply` into an unsafe window; the reboot must wait."""
+    run.say("\n== Phase 2f: apply into an unsafe window: the reboot must wait ==")
+    slot_w, log_w = _boot_window_build(run, bundle_w, version_w, slot_b, log_prev)
+    cmd, slot, offset = _upload_and_stage(run, version_b, None, log_w, slot_w)
+    if slot != slot_b:
+        raise QuickstartError(f"B was staged into {slot}, not its own slot {slot_b}")
+    offset = wait_for_lines_impl(run, log_w, (r"window: unsafe at millis \d+",), 120, start=offset)
+    command_id, t_apply = _send_deferred_apply_and_wait_unsafe(
+        run, cmd=cmd, log_w=log_w, offset=offset, version_w=version_w
+    )
+    _hold_until_safe_window_and_kill(
+        run, cmd=cmd, command_id=command_id, log_w=log_w, offset=offset, t_apply=t_apply
+    )
+    return _verify_return_to_build_b(
+        run, cmd=cmd, command_id=command_id, version_b=version_b, slot_b=slot_b
+    )

@@ -51,7 +51,9 @@ export function MyAccountSection({
     try {
       const body: Parameters<typeof api.updateMe>[0] = {
         display_name: selfDisplayName.trim() || null,
-        email: selfEmail.trim() || null,
+      }
+      if (me.is_superadmin) {
+        body.email = selfEmail.trim() || null
       }
       if (selfNewPassword !== '') {
         body.password = selfNewPassword
@@ -112,7 +114,12 @@ export function MyAccountSection({
               value={selfEmail}
               onChange={(e) => setSelfEmail(e.target.value)}
               placeholder="you@example.com"
-              disabled={busy}
+              title={
+                me.is_superadmin
+                  ? undefined
+                  : 'Only a superadmin can change your account email'
+              }
+              disabled={busy || !me.is_superadmin}
             />
           </label>
           <label>

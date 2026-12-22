@@ -15,7 +15,7 @@ extern "C" {
 #define MS_HTTP_MAX_ATTEMPTS 5
 #define MS_HTTP_DEFAULT_ATTEMPTS 3
 #define MS_HTTP_URL_MAX 192
-#define MS_HTTP_AUTH_MAX 160
+#define MS_HTTP_AUTH_MAX 200
 #define MS_HTTP_ACTION_JSON_MAX 320
 
 typedef enum {

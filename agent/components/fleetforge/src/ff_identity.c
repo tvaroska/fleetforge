@@ -27,7 +27,6 @@
 #include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_flash.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_ota_ops.h"
@@ -475,30 +474,6 @@ static uint32_t running_slot_size(void)
     return running->size;
 }
 
-/* Reported in up/hb as `boot_ok`: "the confirm path has run, or there was none to run".
- * True unless the running slot's otadata state is ESP_OTA_IMG_PENDING_VERIFY, i.e. the
- * bootloader is still waiting for this image to confirm itself (ff_mqtt.c).
- *   - Serially flashed (UNDEFINED / VALID): true; no confirm window exists.
- *   - OTA boot before the announce PUBACK: false. After confirm_this_image() marked it
- *     valid: true. Confirm timer fired and the board is rolling back: still false.
- *   - An image the bootloader never armed (ESP_OTA_IMG_NEW, TXN_BOOTED_NEW): true. Nothing
- *     can roll it back, so there is nothing to wait on; reporting false would be a
- *     permanent false alarm on a working board OTA'd onto a rollback-less bootloader.
- * Read fresh on EVERY heartbeat, never cached like reset_reason: a cached value would say
- * false for the whole life of an OTA boot that confirmed. Timing (R4-fw-1): the heartbeat
- * task starts in on_connected() and first publishes hb_s after that connect, so a healthy
- * OTA boot has normally confirmed by its first hb and reads true; an image stuck in its
- * confirm window reads false until it rolls back. */
-static bool boot_ok(void)
-{
-    const esp_partition_t *running = esp_ota_get_running_partition();
-    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
-    if (running == NULL || esp_ota_get_state_partition(running, &state) != ESP_OK) {
-        return true;
-    }
-    return state != ESP_OTA_IMG_PENDING_VERIFY;
-}
-
 #if defined(ARDUINO)
 /* R3-fw-3: see ff_identity_set_app_versions() in ff_identity_internal.h. Written once in
  * begin() before the fleetforge task exists, read only from that task and the tasks it
@@ -721,134 +696,4 @@ char *ff_identity_enroll_body(const ff_cfg_t *cfg)
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     return json;
-}
-
-static bool append_raw(char *out, size_t cap, size_t *pos, const char *text)
-{
-    const size_t len = strlen(text);
-    if (len >= cap - *pos) {
-        return false;
-    }
-    memcpy(out + *pos, text, len + 1);
-    *pos += len;
-    return true;
-}
-
-static bool append_key(char *out, size_t cap, size_t *pos, bool first, const char *key)
-{
-    int n = snprintf(out + *pos, cap - *pos, "%s\"%s\":", first ? "{" : ",", key);
-    if (n < 0 || (size_t)n >= cap - *pos) {
-        return false;
-    }
-    *pos += (size_t)n;
-    return true;
-}
-
-static bool append_str_field(char *out, size_t cap, size_t *pos, bool first, const char *key,
-                             const char *val)
-{
-    if (!append_key(out, cap, pos, first, key) || !append_raw(out, cap, pos, "\"")) {
-        return false;
-    }
-    for (const unsigned char *p = (const unsigned char *)(val != NULL ? val : ""); *p != '\0';
-         p++) {
-        char esc[8];
-        const char *rep = NULL;
-        switch (*p) {
-        case '"':
-            rep = "\\\"";
-            break;
-        case '\\':
-            rep = "\\\\";
-            break;
-        case '\b':
-            rep = "\\b";
-            break;
-        case '\f':
-            rep = "\\f";
-            break;
-        case '\n':
-            rep = "\\n";
-            break;
-        case '\r':
-            rep = "\\r";
-            break;
-        case '\t':
-            rep = "\\t";
-            break;
-        default:
-            if (*p < 0x20U) {
-                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)*p);
-                rep = esc;
-            } else {
-                esc[0] = (char)*p;
-                esc[1] = '\0';
-                rep = esc;
-            }
-            break;
-        }
-        if (!append_raw(out, cap, pos, rep)) {
-            return false;
-        }
-    }
-    return append_raw(out, cap, pos, "\"");
-}
-
-static bool append_u32_field(char *out, size_t cap, size_t *pos, const char *key, uint32_t val)
-{
-    if (!append_key(out, cap, pos, false, key)) {
-        return false;
-    }
-    int n = snprintf(out + *pos, cap - *pos, "%" PRIu32, val);
-    if (n < 0 || (size_t)n >= cap - *pos) {
-        return false;
-    }
-    *pos += (size_t)n;
-    return true;
-}
-
-static bool append_rssi_field(char *out, size_t cap, size_t *pos, const char *key)
-{
-    if (!append_key(out, cap, pos, false, key)) {
-        return false;
-    }
-    int rssi = 0;
-    int n = ff_net_rssi(&rssi) ? snprintf(out + *pos, cap - *pos, "%d", rssi)
-                               : snprintf(out + *pos, cap - *pos, "null");
-    if (n < 0 || (size_t)n >= cap - *pos) {
-        return false;
-    }
-    *pos += (size_t)n;
-    return true;
-}
-
-static bool append_bool_field(char *out, size_t cap, size_t *pos, const char *key, bool val)
-{
-    if (!append_key(out, cap, pos, false, key)) {
-        return false;
-    }
-    return append_raw(out, cap, pos, val ? "true" : "false");
-}
-
-/* M2 F-2 & F-3: format `up/hb` directly into caller storage with zero cJSON/heap churn,
- * reporting `largest_free_block` (`MALLOC_CAP_INTERNAL`) beside `min_free_heap`. */
-int ff_identity_heartbeat_json(uint32_t uptime_s, char *out, size_t cap)
-{
-    if (out == NULL || cap == 0) {
-        return -1;
-    }
-    size_t pos = 0;
-    out[0] = '\0';
-    if (!append_str_field(out, cap, &pos, true, "fw_version", ff_identity_fw_version()) ||
-        !append_u32_field(out, cap, &pos, "uptime_s", uptime_s) ||
-        !append_rssi_field(out, cap, &pos, "rssi") ||
-        !append_u32_field(out, cap, &pos, "free_heap", esp_get_free_heap_size()) ||
-        !append_u32_field(out, cap, &pos, "min_free_heap", esp_get_minimum_free_heap_size()) ||
-        !append_u32_field(out, cap, &pos, "largest_free_block", (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) ||
-        !append_bool_field(out, cap, &pos, "boot_ok", boot_ok()) ||
-        !append_raw(out, cap, &pos, "}")) {
-        out[0] = '\0';
-        return -1;
-    }
-    return (int)pos;
 }

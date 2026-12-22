@@ -111,6 +111,18 @@ static void test_control_escapes_rejected(void)
         "{\"v\":1,\"gen\":1,\"etag\":\"0123456789abcdef\",\"title\":\"ok\\u007f\",\"blocks\":[]}";
     assert(parse_exact_slice(del_esc, &surf) == MS_PARSE_ERR_CONTROL_ESCAPE);
 
+    /* FE-7: JSON short control escapes (\b, \f, \n, \r, \t) rejected identically to \u00xx. */
+    const char *short_ctrls[5] = {
+        "{\"v\":1,\"gen\":1,\"etag\":\"0123456789abcdef\",\"title\":\"a\\bb\",\"blocks\":[]}",
+        "{\"v\":1,\"gen\":1,\"etag\":\"0123456789abcdef\",\"title\":\"a\\fb\",\"blocks\":[]}",
+        "{\"v\":1,\"gen\":1,\"etag\":\"0123456789abcdef\",\"title\":\"a\\nb\",\"blocks\":[]}",
+        "{\"v\":1,\"gen\":1,\"etag\":\"0123456789abcdef\",\"title\":\"a\\rb\",\"blocks\":[]}",
+        "{\"v\":1,\"gen\":1,\"etag\":\"0123456789abcdef\",\"title\":\"a\\tb\",\"blocks\":[]}",
+    };
+    for (size_t i = 0u; i < 5u; i++) {
+        assert(parse_exact_slice(short_ctrls[i], &surf) == MS_PARSE_ERR_CONTROL_ESCAPE);
+    }
+
     /* Raw unescaped control byte rejected. */
     char raw_ctrl[] =
         "{\"v\":1,\"gen\":1,\"etag\":\"0123456789abcdef\",\"title\":\"a\x01b\",\"blocks\":[]}";
@@ -396,6 +408,19 @@ static void test_http_etag_and_idempotent_retries(const char *wire_json)
     assert(ms_client_fetch(&client, tiny_etag, sizeof(tiny_etag), rx_buf, sizeof(rx_buf),
                            NULL, &next_surf, &changed, &pst) == MS_HTTP_ERR_PARSE);
     assert(pst == MS_PARSE_ERR_TRUNCATED_ID && next_surf.title[0] == '\0' && next_surf.gen == 0);
+
+    /* FE-7: maximum 127-byte password (FF_CRED_MAX_PASS - 1, raw_len == 140) fits MS_HTTP_AUTH_MAX (200). */
+    char max_pw[128];
+    memset(max_pw, 'p', 127u);
+    max_pw[127] = '\0';
+    ms_http_client_t long_pw_client = client;
+    long_pw_client.mqtt_password = max_pw;
+    memset(&ft, 0, sizeof(ft));
+    ft.next_status[0] = 200;
+    ft.next_body[0] = wire_json;
+    assert(ms_client_fetch(&long_pw_client, NULL, 0u, rx_buf, sizeof(rx_buf),
+                           NULL, &next_surf, &changed, &pst) == MS_HTTP_OK);
+    assert(strncmp(ft.last_auth, "Basic ", 6u) == 0 && strlen(ft.last_auth) == 194u);
 }
 
 static void test_audit_regressions(void)

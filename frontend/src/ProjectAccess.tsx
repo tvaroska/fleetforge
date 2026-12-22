@@ -28,6 +28,7 @@ export function ProjectAccess({
   activeProject,
   onSelectProject,
   onSessionExpired,
+  onGroupsChanged,
   open: controlledOpen,
   onToggleOpen,
   tabs,
@@ -37,6 +38,7 @@ export function ProjectAccess({
   activeProject: string
   onSelectProject: (slug: string) => void
   onSessionExpired: () => void
+  onGroupsChanged?: () => void
   open?: boolean
   onToggleOpen?: () => void
   tabs?: ReactNode
@@ -242,6 +244,7 @@ export function ProjectAccess({
                   setSecrets(items)
                 }}
                 onSetOtelEndpoint={setOtelEndpoint}
+                onGroupsChanged={onGroupsChanged}
                 onRefresh={refreshDrawer}
                 onHandleError={handle}
               />

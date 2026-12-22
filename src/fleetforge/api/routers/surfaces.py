@@ -296,6 +296,8 @@ async def put_device_surface(
                 parsed = json.loads(
                     raw_bytes.decode("utf-8"), parse_constant=_reject_non_finite_json
                 )
+            except RecursionError as exc:
+                raise SurfaceValidationError("surface JSON exceeds maximum nesting depth") from exc
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 if payload_format == "auto":
                     doc, source_protocol = translate_a2ui_to_surface(raw_bytes)
@@ -344,7 +346,8 @@ async def get_device_surface(
         auth_header is not None and auth_header.strip().lower().startswith("basic ")
     ):
         async with sessionmaker() as session:
-            await _authenticate_device_for_path(session, auth_header, device_id)
+            device = await _authenticate_device_for_path(session, auth_header, device_id)
+            project_id = device.project_id
     else:
         admin: AuthContext = await require_admin(request, sessionmaker, settings)
         async with sessionmaker() as session:
@@ -357,8 +360,9 @@ async def get_device_surface(
                 required_scope=_SURFACE_READ_SCOPES,
                 not_found=DEVICE_NOT_FOUND,
             )
+            project_id = device.project_id
 
-    record = await store.get_surface(device_id)
+    record = await store.get_surface(device_id, project_id=project_id)
     if record is None:
         raise SURFACE_NOT_FOUND
 
@@ -389,9 +393,10 @@ async def post_device_surface_action(
 ) -> SurfaceActionResponse:
     """Record a device action with `ui_readonly` (`403`), `seen_idem` (`200`), and `gen` (`409`)."""
     async with sessionmaker() as session:
-        await _authenticate_device_for_path(
+        device = await _authenticate_device_for_path(
             session, request.headers.get("authorization"), device_id
         )
+        project_id = device.project_id
 
     raw_bytes = await _read_bounded_body(request, settings.surface_action_max_bytes)
 
@@ -406,6 +411,7 @@ async def post_device_surface_action(
     try:
         result = await store.submit_action(
             device_id=device_id,
+            project_id=project_id,
             idem_key=body.idem_key,
             gen=body.gen,
             verb=body.verb,
@@ -471,8 +477,9 @@ async def get_device_surface_view(
             required_scope=("read",),
             not_found=DEVICE_NOT_FOUND,
         )
+        project_id = device.project_id
 
-    record = await store.get_surface(device_id)
+    record = await store.get_surface(device_id, project_id=project_id)
     if record is None:
         raise SURFACE_NOT_FOUND
 
@@ -515,8 +522,11 @@ async def get_device_surface_inbox(
             required_scope="ui:write",
             not_found=DEVICE_NOT_FOUND,
         )
+        project_id = device.project_id
 
-    actions = await store.list_inbox(device_id, include_acked=include_acked, limit=limit)
+    actions = await store.list_inbox(
+        device_id, project_id=project_id, include_acked=include_acked, limit=limit
+    )
     return SurfaceInboxResponse(
         device_id=device_id,
         actions=[_action_to_inbox_item(a) for a in actions],
@@ -558,6 +568,9 @@ async def ack_device_surface_inbox(
             required_scope="ui:write",
             not_found=DEVICE_NOT_FOUND,
         )
+        project_id = device.project_id
 
-    acked = await store.ack_actions(device_id, body.action_ids, acked_by=admin.subject)
+    acked = await store.ack_actions(
+        device_id, body.action_ids, project_id=project_id, acked_by=admin.subject
+    )
     return SurfaceAckResponse(device_id=device_id, acked=acked)

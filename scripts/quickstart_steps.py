@@ -9,7 +9,6 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 if not __package__:
     _repo_root = str(Path(__file__).resolve().parent.parent)
@@ -204,6 +203,82 @@ def phase_ota(run: Run, bundle_b: Path, version_b: str, log_a: Path) -> tuple[st
     return slot_b, log_b
 
 
+def _upload_and_stage_for_rollback(
+    run: Run,
+    *,
+    bundle: Path,
+    version: str,
+    slot_b: str,
+    log_prev: Path,
+    artifact_label: str,
+    deploy_label: str,
+) -> tuple[str, str, float]:
+    status, body, _ = http(
+        run,
+        "POST",
+        f"/v1/artifact?target=esp32&version={version}&partition_layout={ARDUINO_LAYOUT}",
+        (bundle / "app.bin").read_bytes(),
+        content_type="application/octet-stream",
+    )
+    if status not in (200, 201):
+        raise QuickstartError(f"upload of {version} answered {status}: {body}")
+    run.passed(artifact_label, f"{status}, version {version}")
+    status, body, _ = http(
+        run, "POST", f"/v1/devices/{DEVICE_ID}/deploy", {"version": version, "apply": "on_command"}
+    )
+    if status != 202 or not isinstance(body, dict):
+        raise QuickstartError(f"deploy of {version} answered {status}: {body}")
+    cmd_id = str(body["cmd_id"])
+    run.passed(deploy_label, f"202, cmd_id {cmd_id}")
+
+    started = time.monotonic()
+    staged_line = STAGED_LINE.format(cmd=re.escape(cmd_id))
+    wait_for_lines_impl(run, log_prev, (staged_line,), timeout=240)
+    slot = re.search(staged_line, log_prev.read_text(errors="replace"))
+    if slot is None:
+        raise QuickstartError(f"no `{staged_line}` in {log_prev.name}")
+    slot_new = slot.group(1)
+    if slot_new == slot_b:
+        raise QuickstartError(f"{version} was staged into {slot_new}, the slot B is running from")
+    wait_for_device_impl(
+        run,
+        f"staged ({version})",
+        lambda r: _deploy_of(r).get("cmd_id") == cmd_id and _deploy_of(r).get("state") == "staged",
+        timeout=60,
+        log=log_prev,
+        forbid=lambda row: confirmed_breach(row, cmd_id, version),
+    )
+    return cmd_id, slot_new, started
+
+
+def _wait_reset_line(run: Run, log: Path, position: int, pattern: str, note_label: str) -> None:
+    deadline = time.monotonic() + 15
+    seen = None
+    while time.monotonic() < deadline and seen is None:
+        seen = re.search(pattern, log.read_text(errors="replace")[position:])
+        if seen is None:
+            time.sleep(0.5)
+    run.say(
+        f"  note  {note_label}: "
+        + (repr(seen.group(0)) if seen else "no reset line within 15 s")
+        + " (QEMU cannot survive esp_restart; the power cycle stands in for the reset)"
+    )
+
+
+def _check_bootloader_loaded_slot(run: Run, log_text: str, slot_b: str) -> None:
+    loaded = re.findall(r"Loaded app from partition at offset (0x[0-9a-fA-F]+)", log_text)
+    if not loaded:
+        run.say("  note  the bootloader does not log `Loaded app from partition` (not checked)")
+        return
+    rows = parse_rows((run.tree / ARDUINO_DIR / "partitions.csv").read_text())
+    offset_b = next(offset for name, _, _, offset, _ in rows if name == slot_b)
+    if int(loaded[-1], 16) != offset_b:
+        raise QuickstartError(
+            f"after the rollback the bootloader loaded {loaded[-1]}, not {slot_b} ({offset_b:#x})"
+        )
+    run.passed("bootloader after the rollback", f"loaded {loaded[-1]} = {slot_b}")
+
+
 def phase_rollback(
     run: Run, bundle_r: Path, version_b: str, version_r: str, slot_b: str, log_b: Path
 ) -> Path:
@@ -212,46 +287,14 @@ def phase_rollback(
         "\n== Phase 2c: deploy a broken build (FF_ROLLBACK_TEST): it must roll back, "
         "never confirm =="
     )
-    status, body, _ = http(
+    cmd_id, slot_r, started = _upload_and_stage_for_rollback(
         run,
-        "POST",
-        f"/v1/artifact?target=esp32&version={version_r}&partition_layout={ARDUINO_LAYOUT}",
-        (bundle_r / "app.bin").read_bytes(),
-        content_type="application/octet-stream",
-    )
-    if status not in (200, 201):
-        raise QuickstartError(f"upload of {version_r} answered {status}: {body}")
-    run.passed("POST /v1/artifact (bundle R app.bin)", f"{status}, version {version_r}")
-    status, body, _ = http(
-        run,
-        "POST",
-        f"/v1/devices/{DEVICE_ID}/deploy",
-        {"version": version_r, "apply": "on_command"},
-    )
-    if status != 202 or not isinstance(body, dict):
-        raise QuickstartError(f"deploy of {version_r} answered {status}: {body}")
-    cmd_id = str(body["cmd_id"])
-    run.passed("POST /v1/devices/…/deploy R apply=on_command", f"202, cmd_id {cmd_id}")
-
-    def breach(row: dict[str, Any] | None) -> str | None:
-        return confirmed_breach(row, cmd_id, version_r)
-
-    started = time.monotonic()
-    staged_line = STAGED_LINE.format(cmd=re.escape(cmd_id))
-    wait_for_lines_impl(run, log_b, (staged_line,), timeout=240)
-    slot = re.search(staged_line, log_b.read_text(errors="replace"))
-    if slot is None:
-        raise QuickstartError(f"no `{staged_line}` in {log_b.name}")
-    slot_r = slot.group(1)
-    if slot_r == slot_b:
-        raise QuickstartError(f"R was staged into {slot_r}, the slot B is running from")
-    wait_for_device_impl(
-        run,
-        "staged (R)",
-        lambda r: _deploy_of(r).get("cmd_id") == cmd_id and _deploy_of(r).get("state") == "staged",
-        timeout=60,
-        log=log_b,
-        forbid=breach,
+        bundle=bundle_r,
+        version=version_r,
+        slot_b=slot_b,
+        log_prev=log_b,
+        artifact_label="POST /v1/artifact (bundle R app.bin)",
+        deploy_label="POST /v1/devices/…/deploy R apply=on_command",
     )
     run.passed(
         "deploy state (R)",
@@ -292,17 +335,8 @@ def phase_rollback(
         rf"transaction {re.escape(cmd_id)}: rolled_back \(returned to {slot_b}; "
         rf"{slot_r} did not confirm\)"
     )
-    reset = r"rst:|Guru Meditation|abort\(\)|" + rolled_line
-    deadline = time.monotonic() + 15
-    seen = None
-    while time.monotonic() < deadline and seen is None:
-        seen = re.search(reset, log_r.read_text(errors="replace")[position:])
-        if seen is None:
-            time.sleep(0.5)
-    run.say(
-        "  note  after the timeout: "
-        + (repr(seen.group(0)) if seen else "no reset line within 15 s")
-        + " (QEMU cannot survive esp_restart; the power cycle stands in for the reset)"
+    _wait_reset_line(
+        run, log_r, position, r"rst:|Guru Meditation|abort\(\)|" + rolled_line, "after the timeout"
     )
     text_r = log_r.read_text(errors="replace")
     if re.search(r"CONFIRMED|transaction \S+: confirmed", text_r):
@@ -326,19 +360,7 @@ def phase_rollback(
             (rolled_line, re.escape(f"morse: HELLO (firmware {version_b})")),
             timeout=180,
         )
-    text_r2 = log_r2.read_text(errors="replace")
-    loaded = re.findall(r"Loaded app from partition at offset (0x[0-9a-fA-F]+)", text_r2)
-    if loaded:
-        rows = parse_rows((run.tree / ARDUINO_DIR / "partitions.csv").read_text())
-        offset_b = next(offset for name, _, _, offset, _ in rows if name == slot_b)
-        if int(loaded[-1], 16) != offset_b:
-            raise QuickstartError(
-                f"after the rollback the bootloader loaded {loaded[-1]}, not {slot_b} "
-                f"({offset_b:#x})"
-            )
-        run.passed("bootloader after the rollback", f"loaded {loaded[-1]} = {slot_b}")
-    else:
-        run.say("  note  the bootloader does not log `Loaded app from partition` (not checked)")
+    _check_bootloader_loaded_slot(run, log_r2.read_text(errors="replace"), slot_b)
 
     row = wait_for_device_impl(
         run,
@@ -350,7 +372,7 @@ def phase_rollback(
         ),
         timeout=120,
         log=log_r2,
-        forbid=breach,
+        forbid=lambda r: confirmed_breach(r, cmd_id, version_r),
     )
     summary = check_rollback_row(
         row, cmd_id, version_b, version_r, f"returned to {slot_b}; {slot_r} did not confirm"
@@ -361,6 +383,21 @@ def phase_rollback(
         f"{summary}; {time.monotonic() - started:.0f} s after the deploy",
     )
     return log_r2
+
+
+def _selftest_mode_spec(mode: str, slot_b: str) -> tuple[tuple[str, ...], float, str]:
+    if mode == "fail":
+        kept = "".join(c for c in SELFTEST_FAIL_REASON if c != ";")
+        return (
+            (re.escape(f"custom self-test failed: {kept}"), r"the custom self-test failed "),
+            180.0,
+            selftest_failed_detail(SELFTEST_FAIL_REASON, slot_b),
+        )
+    return (
+        (rf"no self-test result {CONFIRM_TIMEOUT_S} s after an OTA boot",),
+        CONFIRM_TIMEOUT_S + 120.0,
+        f"selftest timed out; returned to {slot_b}",
+    )
 
 
 def phase_selftest_rollback(
@@ -377,43 +414,14 @@ def phase_selftest_rollback(
     label = "2d" if mode == "fail" else "2e"
     what = "fails" if mode == "fail" else "never answers"
     run.say(f"\n== Phase {label}: deploy a build whose self-test {what}: it must roll back ==")
-    status, body, _ = http(
+    cmd_id, slot_new, started = _upload_and_stage_for_rollback(
         run,
-        "POST",
-        f"/v1/artifact?target=esp32&version={version}&partition_layout={ARDUINO_LAYOUT}",
-        (bundle / "app.bin").read_bytes(),
-        content_type="application/octet-stream",
-    )
-    if status not in (200, 201):
-        raise QuickstartError(f"upload of {version} answered {status}: {body}")
-    run.passed(f"POST /v1/artifact ({version} app.bin)", f"{status}, version {version}")
-    status, body, _ = http(
-        run, "POST", f"/v1/devices/{DEVICE_ID}/deploy", {"version": version, "apply": "on_command"}
-    )
-    if status != 202 or not isinstance(body, dict):
-        raise QuickstartError(f"deploy of {version} answered {status}: {body}")
-    cmd_id = str(body["cmd_id"])
-    run.passed(f"POST /v1/devices/…/deploy {version} apply=on_command", f"202, cmd_id {cmd_id}")
-
-    def breach(row: dict[str, Any] | None) -> str | None:
-        return confirmed_breach(row, cmd_id, version)
-
-    started = time.monotonic()
-    staged_line = STAGED_LINE.format(cmd=re.escape(cmd_id))
-    wait_for_lines_impl(run, log_prev, (staged_line,), timeout=240)
-    slot = re.search(staged_line, log_prev.read_text(errors="replace"))
-    if slot is None:
-        raise QuickstartError(f"no `{staged_line}` in {log_prev.name}")
-    slot_new = slot.group(1)
-    if slot_new == slot_b:
-        raise QuickstartError(f"{version} was staged into {slot_new}, the slot B is running from")
-    wait_for_device_impl(
-        run,
-        f"staged ({version})",
-        lambda r: _deploy_of(r).get("cmd_id") == cmd_id and _deploy_of(r).get("state") == "staged",
-        timeout=60,
-        log=log_prev,
-        forbid=breach,
+        bundle=bundle,
+        version=version,
+        slot_b=slot_b,
+        log_prev=log_prev,
+        artifact_label=f"POST /v1/artifact ({version} app.bin)",
+        deploy_label=f"POST /v1/devices/…/deploy {version} apply=on_command",
     )
     run.passed(f"deploy state ({version})", f"staged into {slot_new} (B runs from {slot_b})")
     time.sleep(1)
@@ -421,28 +429,13 @@ def phase_selftest_rollback(
     stop_qemu(run)
 
     log = start_qemu(run, fresh=False, log_name=f"qemu-{mode}.log")
-    never_confirmed = (
-        r"CONFIRMED",
-        r"transaction \S+: confirmed",
-        r"custom self-test passed",
-    )
+    never_confirmed = (r"CONFIRMED", r"transaction \S+: confirmed", r"custom self-test passed")
     common = (
         rf"transaction {re.escape(cmd_id)}: confirming on {slot_new}",
         r"announce acknowledged by the broker",
         re.escape(SELFTEST_RUN_LINE),
     )
-    if mode == "fail":
-        kept = "".join(c for c in SELFTEST_FAIL_REASON if c != ";")
-        decided: tuple[str, ...] = (
-            re.escape(f"custom self-test failed: {kept}"),
-            r"the custom self-test failed ",
-        )
-        timeout = 180.0
-        head = selftest_failed_detail(SELFTEST_FAIL_REASON, slot_b)
-    else:
-        decided = (rf"no self-test result {CONFIRM_TIMEOUT_S} s after an OTA boot",)
-        timeout = CONFIRM_TIMEOUT_S + 120.0
-        head = f"selftest timed out; returned to {slot_b}"
+    decided, timeout, head = _selftest_mode_spec(mode, slot_b)
     for first in (
         rf"OTA boot: {CONFIRM_TIMEOUT_S} s from now",
         re.escape(f"morse: {message} (firmware {version})"),
@@ -451,19 +444,7 @@ def phase_selftest_rollback(
     position = wait_for_lines_impl(
         run, log, (*common, *decided), timeout=timeout, forbidden=never_confirmed
     )
-
-    reset = r"rst:|Guru Meditation|abort\(\)"
-    deadline = time.monotonic() + 15
-    seen = None
-    while time.monotonic() < deadline and seen is None:
-        seen = re.search(reset, log.read_text(errors="replace")[position:])
-        if seen is None:
-            time.sleep(0.5)
-    run.say(
-        "  note  after the decision: "
-        + (repr(seen.group(0)) if seen else "no reset line within 15 s")
-        + " (QEMU cannot survive esp_restart; the power cycle stands in for the reset)"
-    )
+    _wait_reset_line(run, log, position, r"rst:|Guru Meditation|abort\(\)", "after the decision")
     if re.search(r"CONFIRMED|transaction \S+: confirmed", log.read_text(errors="replace")):
         raise QuickstartError(
             f"{log.name}: {version} logged confirmed — the self-test hold is broken (P0, "
@@ -481,19 +462,7 @@ def phase_selftest_rollback(
         timeout=180,
         forbidden=(re.escape(SELFTEST_RUN_LINE),),
     )
-    text = log_back.read_text(errors="replace")
-    loaded = re.findall(r"Loaded app from partition at offset (0x[0-9a-fA-F]+)", text)
-    if loaded:
-        rows = parse_rows((run.tree / ARDUINO_DIR / "partitions.csv").read_text())
-        offset_b = next(offset for name, _, _, offset, _ in rows if name == slot_b)
-        if int(loaded[-1], 16) != offset_b:
-            raise QuickstartError(
-                f"after the rollback the bootloader loaded {loaded[-1]}, not {slot_b} "
-                f"({offset_b:#x})"
-            )
-        run.passed("bootloader after the rollback", f"loaded {loaded[-1]} = {slot_b}")
-    else:
-        run.say("  note  the bootloader does not log `Loaded app from partition` (not checked)")
+    _check_bootloader_loaded_slot(run, log_back.read_text(errors="replace"), slot_b)
 
     row = wait_for_device_impl(
         run,
@@ -505,7 +474,7 @@ def phase_selftest_rollback(
         ),
         timeout=120,
         log=log_back,
-        forbid=breach,
+        forbid=lambda r: confirmed_breach(r, cmd_id, version),
     )
     summary = check_rollback_row(row, cmd_id, version_b, version, head)
     detail = str(_deploy_of(row).get("detail"))

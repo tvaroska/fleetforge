@@ -16,6 +16,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 if not __package__:
     _repo_root = str(Path(__file__).resolve().parent.parent)
@@ -196,6 +197,37 @@ def scenario_selftest_passed(run: Run) -> Outcome:
     return result
 
 
+def _check_selftest_failed_deploy(
+    deploy: dict[str, Any],
+    *,
+    expected: dict[str, Any],
+    seen: set[str],
+    fw: str | None,
+    good_label: str,
+) -> tuple[list[str], list[str]]:
+    problems: list[str] = []
+    if deploy.get("state") != "rolled_back" or deploy.get("is_terminal") is not True:
+        problems.append(
+            f"ended {deploy.get('state')} is_terminal {deploy.get('is_terminal')}, "
+            "wanted rolled_back / true"
+        )
+    if deploy.get("detail") != failed_detail("ota_1"):
+        problems.append(f"detail {deploy.get('detail')!r}, wanted {failed_detail('ota_1')!r}")
+    if (problem := check_selftest(deploy, expected)) is not None:
+        problems.append(problem)
+    steps = step_states(deploy)
+    problems.extend(
+        f"no {needed} step: {steps}"
+        for needed in ("confirming", "rolled_back")
+        if needed not in steps
+    )
+    if "confirmed" in steps or "confirmed" in seen:
+        problems.append("the -stfail image was reported confirmed")
+    if fw != good_label:
+        problems.append(f"fw_version {fw}, wanted back on {good_label}")
+    return problems, steps
+
+
 def scenario_selftest_failed(run: Run) -> Outcome:
     result = Outcome()
     board, label = run.boards["V"], run.labels["stfail"]
@@ -210,29 +242,12 @@ def scenario_selftest_failed(run: Run) -> Outcome:
     if not held:
         result.problems.append(f"never terminal: {json.dumps(deploy)}")
         return result
-    expected = failed_selftest("ota_1")
-    if run.broken("selftest-failed"):
-        expected = PASSED
-    if deploy.get("state") != "rolled_back" or deploy.get("is_terminal") is not True:
-        result.problems.append(
-            f"ended {deploy.get('state')} is_terminal {deploy.get('is_terminal')}, "
-            "wanted rolled_back / true"
-        )
-    if deploy.get("detail") != failed_detail("ota_1"):
-        result.problems.append(
-            f"detail {deploy.get('detail')!r}, wanted {failed_detail('ota_1')!r}"
-        )
-    if (problem := check_selftest(deploy, expected)) is not None:
-        result.problems.append(problem)
-    steps = step_states(deploy)
-    for needed in ("confirming", "rolled_back"):
-        if needed not in steps:
-            result.problems.append(f"no {needed} step: {steps}")
-    if "confirmed" in steps or "confirmed" in seen:
-        result.problems.append("the -stfail image was reported confirmed")
+    expected = PASSED if run.broken("selftest-failed") else failed_selftest("ota_1")
     fw = run.wait_fw(board, run.labels["good"])
-    if fw != run.labels["good"]:
-        result.problems.append(f"fw_version {fw}, wanted back on {run.labels['good']}")
+    problems, steps = _check_selftest_failed_deploy(
+        deploy, expected=expected, seen=seen, fw=fw, good_label=run.labels["good"]
+    )
+    result.problems.extend(problems)
     result.evidence = {
         "cmd_id": cmd_id,
         "state": deploy.get("state"),
@@ -282,6 +297,52 @@ def scenario_apply_now(run: Run) -> Outcome:
     return result
 
 
+def _sample_closed_window(
+    run: Run, device_id: str, cmd_id: str, before: str
+) -> tuple[list[str], list[str]]:
+    samples: list[str] = []
+    problems: list[str] = []
+    for index in range(15):
+        time.sleep(1)
+        sample = run.api.device(device_id)
+        sampled = _deploy(sample)
+        samples.append(f"{sampled.get('state')}/{(sample or {}).get('fw_version')}")
+        if sampled.get("state") != "awaiting_safe_window" or sampled.get("cmd_id") != cmd_id:
+            problems.append(f"sample {index}: {sampled.get('cmd_id')} {sampled.get('state')}")
+        if (sample or {}).get("fw_version") != before:
+            problems.append(f"sample {index}: fw_version {(sample or {}).get('fw_version')}")
+        if "applying" in step_states(sampled):
+            problems.append(f"sample {index}: applying before the window opened")
+    return samples, problems
+
+
+def _check_apply_waits_confirmed(
+    run: Run,
+    *,
+    board: Any,
+    cmd_id: str,
+    command_id: str | None,
+    label: str,
+    deploy: dict[str, Any],
+    held: bool,
+) -> tuple[list[str], list[str], str | None, dict[str, Any] | None]:
+    problems: list[str] = []
+    if not held:
+        problems.append(f"not confirmed within 20 s of the window opening: {deploy.get('state')}")
+    if deploy.get("detail") != SELFTEST_PASSED:
+        problems.append(f"detail {deploy.get('detail')!r}, wanted {SELFTEST_PASSED!r}")
+    steps = step_states(deploy)
+    if not steps_in_order(steps, WAIT_ORDER):
+        problems.append(f"steps out of order: {steps}")
+    fw = run.wait_fw(board, label)
+    if fw != label:
+        problems.append(f"fw_version {fw}, wanted {label}")
+    still = run.api.command(board.device_id, command_id) if command_id else None
+    if (still or {}).get("result") != "deferred":
+        problems.append(f"the command's result became {(still or {}).get('result')}")
+    return problems, steps, fw, still
+
+
 def scenario_apply_waits(run: Run) -> Outcome:
     result = Outcome()
     board, label, before = run.boards["W"], run.labels["waits"], run.labels["now"]
@@ -306,40 +367,23 @@ def scenario_apply_waits(run: Run) -> Outcome:
     waiting_detail = deploy.get("detail")
     if waiting_detail != DETAIL_APPLY_WAITS:
         result.problems.append(f"detail {waiting_detail!r}, wanted {DETAIL_APPLY_WAITS!r}")
-    samples: list[str] = []
-    for index in range(15):
-        time.sleep(1)
-        sample = run.api.device(board.device_id)
-        sampled = _deploy(sample)
-        samples.append(f"{sampled.get('state')}/{(sample or {}).get('fw_version')}")
-        if sampled.get("state") != "awaiting_safe_window" or sampled.get("cmd_id") != cmd_id:
-            result.problems.append(
-                f"sample {index}: {sampled.get('cmd_id')} {sampled.get('state')}"
-            )
-        if (sample or {}).get("fw_version") != before:
-            result.problems.append(f"sample {index}: fw_version {(sample or {}).get('fw_version')}")
-        if "applying" in step_states(sampled):
-            result.problems.append(f"sample {index}: applying before the window opened")
+    samples, sample_problems = _sample_closed_window(run, board.device_id, cmd_id, before)
+    result.problems.extend(sample_problems)
     run.window(True)
     opened = time.monotonic()
     row, held = run.deploy_row(board, cmd_id, lambda d: d.get("state") == "confirmed", 20)
     took = time.monotonic() - opened
     deploy = _deploy(row)
-    if not held:
-        result.problems.append(
-            f"not confirmed within 20 s of the window opening: {deploy.get('state')}"
-        )
-    if deploy.get("detail") != SELFTEST_PASSED:
-        result.problems.append(f"detail {deploy.get('detail')!r}, wanted {SELFTEST_PASSED!r}")
-    steps = step_states(deploy)
-    if not steps_in_order(steps, WAIT_ORDER):
-        result.problems.append(f"steps out of order: {steps}")
-    fw = run.wait_fw(board, label)
-    if fw != label:
-        result.problems.append(f"fw_version {fw}, wanted {label}")
-    still = run.api.command(board.device_id, command_id) if command_id else None
-    if (still or {}).get("result") != "deferred":
-        result.problems.append(f"the command's result became {(still or {}).get('result')}")
+    post_problems, steps, fw, still = _check_apply_waits_confirmed(
+        run,
+        board=board,
+        cmd_id=cmd_id,
+        command_id=command_id,
+        label=label,
+        deploy=deploy,
+        held=held,
+    )
+    result.problems.extend(post_problems)
     result.evidence = {
         "cmd_id": cmd_id,
         "command_id": command_id,

@@ -320,11 +320,9 @@ def flash_offsets(flash_args: Path) -> dict[str, int]:
     return offsets
 
 
-def check_board(run: Run, target: str, fqbn: str, version: str, install_dir: Path) -> None:
-    run.say(f"\n== {fqbn} ==")
-    sketch = run.work / "sketches" / target / "Basic"
-    shutil.copytree(install_dir / "examples" / "Basic", sketch)
-    build = run.work / f"build-{target}"
+def _compile_board_sketch(
+    run: Run, target: str, fqbn: str, sketch: Path, build: Path
+) -> tuple[dict[str, Any], str]:
     started = time.monotonic()
     # JSON, so the "Used library" table is data (arduino-cli 1.5 prints it only with -v).
     argv = [run.cli, "--config-file", run.config, "compile", "-b", fqbn, "--warnings", "all"]
@@ -338,18 +336,29 @@ def check_board(run: Run, target: str, fqbn: str, version: str, install_dir: Pat
     )
     took = time.monotonic() - started
     try:
-        result: Any = json.loads(proc.stdout)
+        parsed: Any = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        result = {}
-    if not isinstance(result, dict):
-        result = {}
+        parsed = {}
+    result: dict[str, Any] = parsed if isinstance(parsed, dict) else {}
     out = f"{result.get('compiler_out', '')}{result.get('compiler_err', '')}{proc.stderr}"
-    # a. exit 0
     if proc.returncode != 0 or result.get("success") is not True:
         detail = out or proc.stdout
         raise CheckError(f"{fqbn}: compile exited {proc.returncode}:\n{detail[-4000:]}")
     run.passed(f"{target} compile", f"exit 0 in {took:.0f} s")
-    # b. no warnings of ours
+    return result, out
+
+
+def _verify_board_library_and_warnings(
+    run: Run,
+    *,
+    target: str,
+    fqbn: str,
+    version: str,
+    install_dir: Path,
+    sketch: Path,
+    result: dict[str, Any],
+    out: str,
+) -> None:
     found = our_warnings(out, sketch)
     if found:
         raise CheckError(
@@ -357,7 +366,6 @@ def check_board(run: Run, target: str, fqbn: str, version: str, install_dir: Pat
         )
     total = sum(1 for line in out.splitlines() if "warning:" in line)
     run.passed(f"{target} warnings from Fleetforge or the sketch", f"0 (all warnings: {total})")
-    # c. the installed copy is the one used
     builder = result.get("builder_result") or {}
     used = [lib for lib in builder.get("used_libraries") or [] if lib.get("name") == "Fleetforge"]
     if len(used) != 1 or used[0].get("version") != version:
@@ -366,7 +374,9 @@ def check_board(run: Run, target: str, fqbn: str, version: str, install_dir: Pat
     if used_dir.resolve() != install_dir.resolve():
         raise CheckError(f"{fqbn}: Fleetforge used from {used_dir}, not {install_dir}")
     run.passed(f"{target} used library", f"Fleetforge {version} {used_dir}")
-    # d. app size
+
+
+def _verify_board_artifacts(run: Run, *, target: str, fqbn: str, build: Path, out: str) -> None:
     app = build / "Basic.ino.bin"
     size = app.stat().st_size if app.is_file() else 0
     if not 0 < size < OTA_SLOT_SIZE:
@@ -374,7 +384,6 @@ def check_board(run: Run, target: str, fqbn: str, version: str, install_dir: Pat
     run.passed(
         f"{target} app size", f"{size} B < {OTA_SLOT_SIZE} ({100 * size / OTA_SLOT_SIZE:.1f}%)"
     )
-    # e. the built table is ab-4m-arduino-v1
     make_manifest = _load_tool("make_manifest")
     lib_bundle = _load_tool("lib_bundle")
     rows = make_manifest.decode_partition_table(build / "Basic.ino.partitions.bin")
@@ -388,7 +397,6 @@ def check_board(run: Run, target: str, fqbn: str, version: str, install_dir: Pat
         f"{target} partitions.bin",
         f"{fingerprint[:8]}…{fingerprint[-4:]} = {lib_bundle.ARDUINO_LAYOUT_ID}",
     )
-    # f. the upload writes where the table says
     offsets = flash_offsets(build / "flash_args")
     if (
         offsets.get("Basic.ino.bin") != APP_OFFSET
@@ -396,7 +404,6 @@ def check_board(run: Run, target: str, fqbn: str, version: str, install_dir: Pat
     ):
         raise CheckError(f"{fqbn}: flash_args offsets {offsets}")
     run.passed(f"{target} flash_args", "app @ 0x10000, boot_app0 @ 0xe000")
-    # g. the strong verifyRollbackLater
     nm = find_nm(run, target)
     code, symbols = sh([nm, build / "Basic.ino.elf"], SHORT_TIMEOUT)
     if code != 0:
@@ -405,16 +412,33 @@ def check_board(run: Run, target: str, fqbn: str, version: str, install_dir: Pat
     if " T verifyRollbackLater" not in line:
         raise CheckError(f"{fqbn}: verifyRollbackLater is {line.strip() or 'absent'}, want T")
     run.passed(f"{target} verifyRollbackLater", line.strip())
-    # h. the ff-lib INFO line survived (LOG_LOCAL_LEVEL prelude)
     if FF_LIB_LOG_NEEDLE not in app.read_bytes():
         raise CheckError(
             f"{fqbn}: the app has no {FF_LIB_LOG_NEEDLE.decode()!r}: LOG_LOCAL_LEVEL did not "
             "reach the library's compile, every ESP_LOGI of it is compiled out"
         )
     run.passed(f"{target} ff-lib INFO string", FF_LIB_LOG_NEEDLE.decode())
-    # i. observation only
     maximum = re.search(r"^Sketch uses .*$", out, re.M)
     run.observed(f"{target} size line", maximum.group(0) if maximum else "absent")
+
+
+def check_board(run: Run, target: str, fqbn: str, version: str, install_dir: Path) -> None:
+    run.say(f"\n== {fqbn} ==")
+    sketch = run.work / "sketches" / target / "Basic"
+    shutil.copytree(install_dir / "examples" / "Basic", sketch)
+    build = run.work / f"build-{target}"
+    result, out = _compile_board_sketch(run, target, fqbn, sketch, build)
+    _verify_board_library_and_warnings(
+        run,
+        target=target,
+        fqbn=fqbn,
+        version=version,
+        install_dir=install_dir,
+        sketch=sketch,
+        result=result,
+        out=out,
+    )
+    _verify_board_artifacts(run, target=target, fqbn=fqbn, build=build, out=out)
 
 
 # ── main ──────────────────────────────────────────────────────────────────────────────────

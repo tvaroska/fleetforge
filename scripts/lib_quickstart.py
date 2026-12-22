@@ -462,7 +462,7 @@ def phase_board(run: Run, only_safe_window: bool = False) -> None:
         run.say("  note  still online 30 s after the unplug (reported, not a failure)")
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _parse_quickstart_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0] if __doc__ else None)
     parser.add_argument("--build-only", action="store_true", help="Phase 1 only: no stack, no QEMU")
     parser.add_argument(
@@ -491,7 +491,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.fresh_pio_core and not args.build_only:
         parser.error("--fresh-pio-core needs --build-only (the board phase gains nothing)")
+    return args
 
+
+def _cleanup_quickstart(run: Run, root: Path, *, keep: bool) -> None:
+    if run.qemu is not None:
+        stop_qemu(run)
+    if run.token_id is not None and not run.token_burned:
+        try:
+            status, _, _ = http(run, "POST", f"/v1/enrollment-tokens/{run.token_id}/revoke")
+            run.say(f"  the unused enrollment token {run.token_id} was revoked ({status})")
+        except OSError as error:
+            run.say(f"  could NOT revoke enrollment token {run.token_id}: {error}")
+    if keep:
+        run.say(f"\nKEPT {root} — it holds a LIVE credential (.qemu/); delete it when done.")
+    else:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_quickstart_args(argv)
     port = args.base.rsplit(":", 1)[-1].strip("/")
     root = Path(tempfile.mkdtemp(prefix="ff-quickstart-"))
     root.chmod(0o700)
@@ -529,18 +548,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         run.say(f"\nFAILED: {error}")
         code = 1
     finally:
-        if run.qemu is not None:
-            stop_qemu(run)
-        if run.token_id is not None and not run.token_burned:
-            try:
-                status, _, _ = http(run, "POST", f"/v1/enrollment-tokens/{run.token_id}/revoke")
-                run.say(f"  the unused enrollment token {run.token_id} was revoked ({status})")
-            except OSError as error:
-                run.say(f"  could NOT revoke enrollment token {run.token_id}: {error}")
-        if args.keep:
-            run.say(f"\nKEPT {root} — it holds a LIVE credential (.qemu/); delete it when done.")
-        else:
-            shutil.rmtree(root, ignore_errors=True)
+        _cleanup_quickstart(run, root, keep=args.keep)
 
     run.say(f"\n== {'PASS' if code == 0 else 'FAIL'} ({time.monotonic() - started:.0f} s) ==")
     if code == 0:

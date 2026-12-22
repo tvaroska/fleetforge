@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Path, status
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fleetforge.api.deps import (
@@ -31,9 +31,14 @@ from fleetforge.api.schemas import (
 )
 from fleetforge.broker import CommandPublisher, CommandPublishError, cfg_payload
 from fleetforge.db.models import Device, Project, ProjectRole, ProjectSecret
-from fleetforge.secrets_crypto import encrypt_secret
+from fleetforge.secrets_crypto import SecretKeyNotConfiguredError, encrypt_secret
 
 logger = logging.getLogger(__name__)
+
+_BUMP_SECRETS_REV_SQL = text(
+    "UPDATE projects SET secrets_rev = COALESCE(secrets_rev, 0) + 1, updated_at = :now "
+    "WHERE id = :pid RETURNING secrets_rev"
+)
 
 router = APIRouter(
     prefix="/v1/projects",
@@ -81,7 +86,9 @@ async def _publish_project_cfg(
                 )
 
 
-async def _project_secret_list(session: AsyncSession, proj: Project) -> ProjectSecretList:
+async def _project_secret_list(
+    session: AsyncSession, proj: Project, *, secrets_rev: int | None = None
+) -> ProjectSecretList:
     rows = (
         await session.scalars(
             select(ProjectSecret)
@@ -90,7 +97,7 @@ async def _project_secret_list(session: AsyncSession, proj: Project) -> ProjectS
         )
     ).all()
     return ProjectSecretList(
-        secrets_rev=proj.secrets_rev,
+        secrets_rev=proj.secrets_rev if secrets_rev is None else secrets_rev,
         secrets=[ProjectSecretSummary(key=r.key, updated_at=r.updated_at) for r in rows],
     )
 
@@ -139,7 +146,13 @@ async def upsert_project_secret(
             required_scope="deploy",
         )
         now = now_utc()
-        ciphertext = encrypt_secret(body.value, settings)
+        try:
+            ciphertext = encrypt_secret(body.value, settings)
+        except SecretKeyNotConfiguredError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from None
         existing = await session.get(ProjectSecret, (proj.id, key))
         if existing is not None:
             existing.ciphertext = ciphertext
@@ -153,11 +166,17 @@ async def upsert_project_secret(
                     updated_at=now,
                 )
             )
-        proj.secrets_rev = (proj.secrets_rev or 0) + 1
+        await session.flush()
+        rev = int(
+            (
+                await session.execute(_BUMP_SECRETS_REV_SQL, {"now": now, "pid": proj.id})
+            ).scalar_one()
+        )
+        proj.secrets_rev = rev
         proj.updated_at = now
         await session.commit()
-        rev, pid = proj.secrets_rev, proj.id
-        summary = await _project_secret_list(session, proj)
+        pid = proj.id
+        summary = await _project_secret_list(session, proj, secrets_rev=rev)
 
     await _publish_project_cfg(sessionmaker, publisher, pid, rev)
     return summary
@@ -193,11 +212,17 @@ async def delete_project_secret(
             )
         now = now_utc()
         await session.delete(existing)
-        proj.secrets_rev = (proj.secrets_rev or 0) + 1
+        await session.flush()
+        rev = int(
+            (
+                await session.execute(_BUMP_SECRETS_REV_SQL, {"now": now, "pid": proj.id})
+            ).scalar_one()
+        )
+        proj.secrets_rev = rev
         proj.updated_at = now
         await session.commit()
-        rev, pid = proj.secrets_rev, proj.id
-        summary = await _project_secret_list(session, proj)
+        pid = proj.id
+        summary = await _project_secret_list(session, proj, secrets_rev=rev)
 
     await _publish_project_cfg(sessionmaker, publisher, pid, rev)
     return summary

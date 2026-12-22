@@ -217,6 +217,26 @@ class TestValidate:
     def test_a_valid_ethernet_config_passes(self) -> None:
         ff_cfg.validate({**MINIMAL, "link": "ethernet", "hb_s": 10})
 
+    def test_hb_s_zero_overflow_and_field_byte_caps_are_refused(self) -> None:
+        """FE-4: validate rejects hb_s=0, hb_s>86400, bool hb_s, and strings exceeding ff_cfg.h caps."""
+        for bad_hb in (0, -5, 86401, True):
+            with pytest.raises(ff_cfg.ConfigError, match="--hb"):
+                ff_cfg.validate({**MINIMAL, "link": "ethernet", "hb_s": bad_hb})
+        ff_cfg.validate({**MINIMAL, "link": "ethernet", "hb_s": 86400})
+
+        with pytest.raises(ff_cfg.ConfigError, match="api_base"):
+            ff_cfg.validate(
+                {**MINIMAL, "link": "ethernet", "api_base": "https://e.test/" + "a" * 150}
+            )
+        with pytest.raises(ff_cfg.ConfigError, match="mqtt_uri"):
+            ff_cfg.validate(
+                {**MINIMAL, "link": "ethernet", "mqtt_uri": "mqtts://e.test/" + "b" * 150}
+            )
+        with pytest.raises(ff_cfg.ConfigError, match="token"):
+            ff_cfg.validate({**MINIMAL, "link": "ethernet", "token": "t" * 128})
+        with pytest.raises(ff_cfg.ConfigError, match="ntp"):
+            ff_cfg.validate({**MINIMAL, "link": "ethernet", "ntp": "n" * 64})
+
 
 class TestDescribeHidesSecrets:
     def test_token_and_psk_are_never_rendered(self) -> None:
@@ -494,7 +514,7 @@ class TestAnnounceMatchesTheSpec:
 
     def test_heartbeat_carries_the_spec_fields(self) -> None:
         """Every key of the spec's hb example, parsed (R4-fw-1), not a hard-coded list."""
-        source = _code(FF_IDENTITY_C)
+        source = _code(read_c_family("ff_identity"))
         keys = spec_hb_keys()
         assert "min_free_heap" in keys
         for key in keys:
@@ -530,7 +550,7 @@ class TestTheReportedVersionIsTheRunningOne:
         assert "const char *ff_identity_fw_version(void);" in _code(FF_IDENTITY_H)
 
     def test_announce_and_heartbeat_both_use_it(self) -> None:
-        source = _code(FF_IDENTITY_C)
+        source = _code(read_c_family("ff_identity"))
         announce = _function_body(source, "announce_object")
         heartbeat = _function_body(source, "ff_identity_heartbeat_json")
         assert (

@@ -54,7 +54,9 @@ export function DeployPolicyCard({
 
   useEffect(() => {
     setPolicies([])
+    setSelectedRings([])
     setPendingEval(null)
+    setEvalVersionByPolicy({})
     setEvalResultByPolicy({})
     setStatusMsg(null)
     setErrorMsg(null)

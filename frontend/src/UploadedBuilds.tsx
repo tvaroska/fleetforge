@@ -8,12 +8,14 @@ import { SimulationBadge } from './SimulationBadge'
 export function UploadedBuilds({
   artifacts,
   projectSlug,
+  groups: propGroups,
   onGoToFleet,
   onDeployed,
   onSessionExpired,
 }: {
   artifacts: Artifacts
   projectSlug: string
+  groups?: DeviceGroupSummary[]
   onGoToFleet: () => void
   onDeployed: () => void
   onSessionExpired: () => void
@@ -28,30 +30,42 @@ export function UploadedBuilds({
     version: string
     rowGroupId: string
   } | null>(null)
-  const [groups, setGroups] = useState<DeviceGroupSummary[]>([])
+  const [fetchedGroups, setFetchedGroups] = useState<DeviceGroupSummary[]>([])
   const [targetGroupByRow, setTargetGroupByRow] = useState<Record<string, string>>({})
   const [overrideSimByRow, setOverrideSimByRow] = useState<Record<string, boolean>>({})
 
   useEffect(() => {
+    setPendingAction(null)
+    setTargetGroupByRow({})
+    setOverrideSimByRow({})
+  }, [projectSlug])
+
+  useEffect(() => {
+    if (propGroups !== undefined) return
     let active = true
     if (typeof api.listGroups === 'function') {
       api
         .listGroups(projectSlug !== 'default' ? projectSlug : undefined)
         .then((res) => {
           if (active) {
-            setGroups(res.groups ?? [])
+            setFetchedGroups(res.groups ?? [])
           }
         })
-        .catch(() => {
-          if (active) {
-            setGroups([])
+        .catch((err: unknown) => {
+          if (!active) return
+          if (err instanceof ApiError && err.isUnauthorized) {
+            onSessionExpired()
+            return
           }
+          setFetchedGroups([])
         })
     }
     return () => {
       active = false
     }
-  }, [projectSlug])
+  }, [projectSlug, propGroups, onSessionExpired])
+
+  const groups = propGroups ?? fetchedGroups
 
   const rows: ArtifactSummary[] = []
   for (const list of artifacts.byTarget.values()) {
@@ -309,12 +323,14 @@ export function UploadedBuilds({
                         <select
                           aria-label="Target group"
                           value={rowGroupId}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const nextGroup = e.target.value
                             setTargetGroupByRow((prev) => ({
                               ...prev,
-                              [rowKey]: e.target.value,
+                              [rowKey]: nextGroup,
                             }))
-                          }
+                            setPendingAction((prev) => (prev?.rowKey === rowKey ? null : prev))
+                          }}
                           disabled={deployingKey !== null}
                         >
                           <option value="">All groups</option>

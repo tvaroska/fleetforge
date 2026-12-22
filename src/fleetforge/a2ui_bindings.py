@@ -131,6 +131,8 @@ def _decode_json_stream(raw: str) -> list[dict[str, Any]]:
         raise SurfaceValidationError("empty A2UI payload")
     try:
         parsed = json.loads(stripped, parse_constant=_reject_json_constant)
+    except RecursionError as exc:
+        raise SurfaceValidationError("A2UI JSON exceeds maximum nesting depth") from exc
     except json.JSONDecodeError:
         messages: list[dict[str, Any]] = []
         for idx, line in enumerate(stripped.splitlines(), start=1):
@@ -139,6 +141,10 @@ def _decode_json_stream(raw: str) -> list[dict[str, Any]]:
                 continue
             try:
                 obj = json.loads(item, parse_constant=_reject_json_constant)
+            except RecursionError as exc:
+                raise SurfaceValidationError(
+                    f"A2UI JSONL line {idx} exceeds maximum nesting depth"
+                ) from exc
             except json.JSONDecodeError as exc:
                 raise SurfaceValidationError(f"invalid A2UI JSONL on line {idx}") from exc
             if not isinstance(obj, dict):
@@ -233,7 +239,12 @@ def set_pointer(model: dict[str, Any], path: str | None, value: Any) -> dict[str
     return root
 
 
-def _decode_v08_entry(entry: Mapping[str, Any]) -> Any:
+MAX_V08_DECODE_DEPTH = 32
+
+
+def _decode_v08_entry(entry: Mapping[str, Any], *, _depth: int = 0) -> Any:
+    if _depth > MAX_V08_DECODE_DEPTH:
+        raise SurfaceValidationError("A2UI v0.8 dataModelUpdate exceeds maximum nesting depth")
     if "valueString" in entry:
         return str(entry["valueString"])
     if "valueNumber" in entry:
@@ -244,11 +255,11 @@ def _decode_v08_entry(entry: Mapping[str, Any]) -> Any:
         mapped: dict[str, Any] = {}
         for sub in entry["valueMap"]:
             if isinstance(sub, Mapping) and isinstance(sub.get("key"), str):
-                mapped[sub["key"]] = _decode_v08_entry(sub)
+                mapped[sub["key"]] = _decode_v08_entry(sub, _depth=_depth + 1)
         return mapped
     if "valueList" in entry and isinstance(entry["valueList"], list):
         return [
-            _decode_v08_entry(sub) if isinstance(sub, Mapping) else sub
+            _decode_v08_entry(sub, _depth=_depth + 1) if isinstance(sub, Mapping) else sub
             for sub in entry["valueList"]
         ]
     return entry.get("value")

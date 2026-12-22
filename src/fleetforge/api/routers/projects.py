@@ -5,15 +5,18 @@ Isolates boards, groups, enrollment tokens, and version labels per project
 """
 
 import logging
+import uuid
+from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Path, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from fleetforge.api.deps import (
     FORBIDDEN,
+    READ_SCOPES,
     AdminDep,
     AuthContext,
     CommandPublisherDep,
@@ -23,6 +26,7 @@ from fleetforge.api.deps import (
     cookie_scheme,
     now_utc,
     resolve_project_for_request,
+    token_cache,
     visible_projects_with_roles,
 )
 from fleetforge.api.router_helpers import resolve_deploy_sender as _sender
@@ -42,6 +46,7 @@ from fleetforge.api.schemas import (
     ProjectSummary,
     ProjectUpdate,
 )
+from fleetforge.auth.cache import VerifiedSecretCache
 from fleetforge.broker import (
     CommandPublisher,
     CommandPublishError,
@@ -69,7 +74,11 @@ from fleetforge.rollout import (
     matches_project_tracking,
 )
 from fleetforge.rollout_types import RolloutBrokerError, RolloutValidationError
-from fleetforge.secrets_crypto import decrypt_secret, encrypt_secret
+from fleetforge.secrets_crypto import (
+    SecretKeyNotConfiguredError,
+    decrypt_secret,
+    encrypt_secret,
+)
 from fleetforge.url_safety import (
     public_https_transport,
     resolve_and_validate_public_https_url,
@@ -81,6 +90,14 @@ router = APIRouter(
     prefix="/v1/projects",
     tags=["projects"],
     dependencies=[Depends(bearer_scheme), Depends(cookie_scheme)],
+)
+
+CacheDep = Annotated[VerifiedSecretCache, Depends(token_cache)]
+
+_REVOKE_PROJECT_USER_TOKENS_SQL = text(
+    "UPDATE admin_tokens SET revoked_at = now() "
+    "WHERE user_id = :user_id AND project_id = :project_id "
+    "AND revoked_at IS NULL RETURNING id"
 )
 
 
@@ -120,6 +137,8 @@ def _project_summary(
 )
 async def list_projects(admin: AdminDep, sessionmaker: SessionMakerDep) -> ProjectList:
     """List projects visible to `admin`, ordered by `slug`."""
+    if "admin" not in admin.scopes and not (READ_SCOPES & set(admin.scopes)):
+        raise FORBIDDEN
     async with sessionmaker() as session:
         rows = await visible_projects_with_roles(session, admin)
         return ProjectList(projects=[_project_summary(proj, role=role) for proj, role in rows])
@@ -142,6 +161,17 @@ async def create_project(
         raise FORBIDDEN
 
     now = now_utc()
+    try:
+        enc_webhook_header = (
+            encrypt_secret(body.ci_webhook_header, settings) if body.ci_webhook_header else None
+        )
+        enc_otel_headers = (
+            encrypt_secret(body.otel_headers, settings) if body.otel_headers else None
+        )
+    except SecretKeyNotConfiguredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from None
     proj = Project(
         slug=body.slug,
         name=body.name,
@@ -151,11 +181,9 @@ async def create_project(
         track_ref=body.track_ref,
         auto_deploy_target=body.auto_deploy_target,
         ci_webhook_url=body.ci_webhook_url,
-        ci_webhook_header=(
-            encrypt_secret(body.ci_webhook_header, settings) if body.ci_webhook_header else None
-        ),
+        ci_webhook_header=enc_webhook_header,
         otel_endpoint=body.otel_endpoint,
-        otel_headers=encrypt_secret(body.otel_headers, settings) if body.otel_headers else None,
+        otel_headers=enc_otel_headers,
         created_at=now,
         updated_at=now,
     )
@@ -197,7 +225,11 @@ async def _trigger_ci_webhook(proj: Project, settings: Settings | None = None) -
         return False
     headers: dict[str, str] = {"Content-Type": "application/json"}
     if proj.ci_webhook_header:
-        headers["Authorization"] = decrypt_secret(proj.ci_webhook_header, settings)
+        try:
+            headers["Authorization"] = decrypt_secret(proj.ci_webhook_header, settings)
+        except ValueError as exc:
+            logger.warning("CI webhook header decryption failed for project %s: %s", proj.slug, exc)
+            return False
     payload = {
         "project": proj.slug,
         "repo_url": proj.repo_url,
@@ -212,7 +244,7 @@ async def _trigger_ci_webhook(proj: Project, settings: Settings | None = None) -
         ) as client:
             resp = await client.post(webhook_url, json=payload, headers=headers)
             return 200 <= resp.status_code < 300
-    except httpx.HTTPError:
+    except (httpx.HTTPError, UnicodeEncodeError, ValueError):
         logger.warning("CI webhook dispatch failed for project %s", proj.slug, exc_info=True)
         return False
 
@@ -232,14 +264,19 @@ def _apply_project_patch_fields(
     for attr in ("description", "repo_url", "track_ref", "ci_webhook_url", "otel_endpoint"):
         if attr in fields:
             setattr(proj, attr, getattr(body, attr))
-    if "ci_webhook_header" in fields:
-        proj.ci_webhook_header = (
-            encrypt_secret(body.ci_webhook_header, settings) if body.ci_webhook_header else None
-        )
-    if "otel_headers" in fields:
-        proj.otel_headers = (
-            encrypt_secret(body.otel_headers, settings) if body.otel_headers else None
-        )
+    try:
+        if "ci_webhook_header" in fields:
+            proj.ci_webhook_header = (
+                encrypt_secret(body.ci_webhook_header, settings) if body.ci_webhook_header else None
+            )
+        if "otel_headers" in fields:
+            proj.otel_headers = (
+                encrypt_secret(body.otel_headers, settings) if body.otel_headers else None
+            )
+    except SecretKeyNotConfiguredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from None
     proj.updated_at = now_utc()
 
 
@@ -691,11 +728,13 @@ async def remove_project_member(
     *,
     admin: AdminDep,
     sessionmaker: SessionMakerDep,
+    cache: CacheDep,
 ) -> None:
     """Remove `username` from `slug` (refuses removing the last `owner`)."""
     if "admin" not in admin.scopes:
         raise FORBIDDEN
 
+    revoked_ids: list[object] = []
     async with sessionmaker() as session:
         proj = await resolve_project_for_request(session, admin, slug, min_role=ProjectRole.OWNER)
         user = await session.scalar(select(User).where(User.username == username))
@@ -716,4 +755,13 @@ async def remove_project_member(
                 detail="cannot remove the last owner of a project",
             )
         await session.delete(existing)
+        res = await session.execute(
+            _REVOKE_PROJECT_USER_TOKENS_SQL,
+            {"user_id": user.id, "project_id": proj.id},
+        )
+        revoked_ids = list(res.scalars().all())
         await session.commit()
+
+    for tid in revoked_ids:
+        if isinstance(tid, uuid.UUID):
+            cache.forget(tid)

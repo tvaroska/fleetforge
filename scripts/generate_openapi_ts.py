@@ -57,58 +57,68 @@ def _dedupe_union(arms: list[str]) -> str:
     return " | ".join(seen) if seen else "unknown"
 
 
-def _ts_type_expr(prop: dict[str, Any], schemas: dict[str, Any]) -> str:
-    if "$ref" in prop:
-        return str(prop["$ref"]).rsplit("/", 1)[-1]
+_PRIMITIVE_TS_TYPES: dict[str, str] = {
+    "string": "string",
+    "integer": "number",
+    "number": "number",
+    "boolean": "boolean",
+    "null": "null",
+}
 
-    if "const" in prop:
-        return _ts_literal(prop["const"])
 
-    if "enum" in prop:
-        arms = [_ts_literal(v) for v in prop["enum"]]
-        if prop.get("type") == "null" and "null" not in arms:
-            arms.append("null")
-        return _dedupe_union(arms)
-
-    if "anyOf" in prop or "oneOf" in prop:
-        branches = prop.get("anyOf") or prop.get("oneOf") or []
-        return _dedupe_union([_ts_type_expr(b, schemas) for b in branches])
-
-    if "allOf" in prop:
-        items = prop["allOf"]
-        if len(items) == 1:
-            return _ts_type_expr(items[0], schemas)
-        return " & ".join(_ts_type_expr(item, schemas) for item in items)
-
-    schema_type = prop.get("type")
-    if isinstance(schema_type, list):
-        arms = [_ts_type_expr({**prop, "type": t}, schemas) for t in schema_type]
-        return _dedupe_union(arms)
-
-    if schema_type == "string":
-        return "string"
-    if schema_type in ("integer", "number"):
-        return "number"
-    if schema_type == "boolean":
-        return "boolean"
-    if schema_type == "null":
-        return "null"
+def _ts_container_type(schema_type: str, prop: dict[str, Any], schemas: dict[str, Any]) -> str:
     if schema_type == "array":
         items_schema = prop.get("items")
         item_ts = (
             _ts_type_expr(items_schema, schemas) if isinstance(items_schema, dict) else "unknown"
         )
-        if " | " in item_ts or " & " in item_ts:
-            return f"({item_ts})[]"
-        return f"{item_ts}[]"
+        return f"({item_ts})[]" if (" | " in item_ts or " & " in item_ts) else f"{item_ts}[]"
     if schema_type == "object":
         add_props = prop.get("additionalProperties")
         if isinstance(add_props, dict):
             return f"Record<string, {_ts_type_expr(add_props, schemas)}>"
-        if "properties" in prop:
-            return _render_inline_object(prop, schemas)
-        return "Record<string, unknown>"
+        return (
+            _render_inline_object(prop, schemas)
+            if "properties" in prop
+            else "Record<string, unknown>"
+        )
+    return "unknown"
 
+
+def _ts_combinator_type(prop: dict[str, Any], schemas: dict[str, Any]) -> str | None:
+    if "$ref" in prop:
+        return str(prop["$ref"]).rsplit("/", 1)[-1]
+    if "const" in prop:
+        return _ts_literal(prop["const"])
+    if "enum" in prop:
+        arms = [_ts_literal(v) for v in prop["enum"]]
+        if prop.get("type") == "null" and "null" not in arms:
+            arms.append("null")
+        return _dedupe_union(arms)
+    if "anyOf" in prop or "oneOf" in prop:
+        branches = prop.get("anyOf") or prop.get("oneOf") or []
+        return _dedupe_union([_ts_type_expr(b, schemas) for b in branches])
+    if "allOf" in prop:
+        items = prop["allOf"]
+        if len(items) == 1:
+            return _ts_type_expr(items[0], schemas)
+        return " & ".join(_ts_type_expr(item, schemas) for item in items)
+    return None
+
+
+def _ts_type_expr(prop: dict[str, Any], schemas: dict[str, Any]) -> str:
+    combined = _ts_combinator_type(prop, schemas)
+    if combined is not None:
+        return combined
+
+    schema_type = prop.get("type")
+    if isinstance(schema_type, list):
+        return _dedupe_union([_ts_type_expr({**prop, "type": t}, schemas) for t in schema_type])
+    if isinstance(schema_type, str):
+        primitive = _PRIMITIVE_TS_TYPES.get(schema_type)
+        if primitive is not None:
+            return primitive
+        return _ts_container_type(schema_type, prop, schemas)
     return "unknown"
 
 

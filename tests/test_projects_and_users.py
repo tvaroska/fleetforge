@@ -818,3 +818,62 @@ async def test_a_member_added_with_put_is_listed_and_post_is_not_a_route(
             "/v1/projects/default/members/nobody", headers=admin_headers, json={"role": "viewer"}
         )
         assert r.status_code == 404, r.text
+
+
+async def test_removing_member_revokes_and_evicts_pinned_tokens_and_list_projects_requires_read_scope(
+    admin_app: FastAPI, engine: AsyncEngine, clean_tables: None
+) -> None:
+    """FC-2: removing a project member revokes & cache-evicts their pinned tokens, and GET /v1/projects enforces READ_SCOPES."""
+    _ = clean_tables
+    admin_headers = _bearer(await login_admin(admin_app))
+
+    async with client_for(admin_app, base_url="https://testserver") as client:
+        await _create_project(client, admin_headers, "alpha")
+        alpha_id = await _project_id(engine, "alpha")
+        await _add_device(engine, ALPHA_DEVICE, alpha_id)
+
+        user_hdr = await _user_session(client, admin_headers, "bob", {"alpha": "owner"})
+        await _user_session(client, admin_headers, "carol", {"alpha": "owner"})
+
+        # Issue a project-pinned token for bob and warm the token cache with a live request.
+        tok_res = await client.post(
+            "/v1/auth/tokens",
+            headers=user_hdr,
+            json={"name": "bob-ci", "project": "alpha", "scopes": ["read", "deploy"]},
+        )
+        assert tok_res.status_code == 201, tok_res.text
+        pinned_hdr = _bearer(tok_res.json()["token"])
+        assert (
+            await client.get("/v1/devices?project=alpha", headers=pinned_hdr)
+        ).status_code == 200
+        assert (await client.get("/v1/projects", headers=pinned_hdr)).status_code == 200
+
+        # Remove bob from project alpha -> pinned token must be revoked AND cache-evicted immediately.
+        rm = await client.delete("/v1/projects/alpha/members/bob", headers=admin_headers)
+        assert rm.status_code == 204, rm.text
+        assert (
+            await client.get("/v1/devices?project=alpha", headers=pinned_hdr)
+        ).status_code == 401
+        assert (await client.get("/v1/projects", headers=pinned_hdr)).status_code == 401
+
+        # Even if an unrevoked pinned token for bob existed in DB, `visible_project_ids` verifies active membership.
+        unrevoked_tok, _ = await _userless_token(engine, alpha_id, ["read"], "bob-orphan")
+        async with AsyncSession(engine) as session:
+            bob_id = await session.scalar(select(User.id).where(User.username == "bob"))
+            await session.execute(
+                text("UPDATE admin_tokens SET user_id = :uid WHERE name = 'bob-orphan'"),
+                {"uid": bob_id},
+            )
+            await session.commit()
+        r_orphan = await client.get("/v1/devices?project=alpha", headers=_bearer(unrevoked_tok))
+        assert r_orphan.status_code == 403, r_orphan.text
+        r_orphan_proj = await client.get("/v1/projects", headers=_bearer(unrevoked_tok))
+        assert r_orphan_proj.status_code == 200
+        assert r_orphan_proj.json()["projects"] == []
+        r_orphan_pp = await client.get("/v1/partition-profiles", headers=_bearer(unrevoked_tok))
+        assert r_orphan_pp.status_code == 200, r_orphan_pp.text
+        assert ALPHA_DEVICE not in r_orphan_pp.text
+
+        # Narrow non-read token (e.g. ui:write-only) is refused on GET /v1/projects with 403.
+        ui_tok, _ = await _userless_token(engine, alpha_id, ["ui:write"], "alpha-ui-write")
+        assert (await client.get("/v1/projects", headers=_bearer(ui_tok))).status_code == 403

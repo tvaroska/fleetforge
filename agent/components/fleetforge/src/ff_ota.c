@@ -630,21 +630,23 @@ ff_ota_txn_t ff_ota_txn_phase(const char *cmd_id, char *held, size_t held_len)
         held = NULL;
     }
     bool running;
+    bool dock_staging;
     bool match;
     bool cancel;
     ff_ota_txn_t phase;
     portENTER_CRITICAL(&s_cancel_lock);
     running = s_running;
+    dock_staging = s_dock_staging;
     phase = s_phase;
     cancel = s_cancel;
-    match = running && cmd_id != NULL && strcmp(cmd_id, s_running_cmd_id) == 0;
-    if (running && held != NULL && (cmd_id == NULL || match)) {
+    match = running && !dock_staging && cmd_id != NULL && strcmp(cmd_id, s_running_cmd_id) == 0;
+    if (running && !dock_staging && held != NULL && (cmd_id == NULL || match)) {
         strlcpy(held, s_running_cmd_id, held_len);
     }
     portEXIT_CRITICAL(&s_cancel_lock);
 
     if (running && cmd_id == NULL) {
-        return phase != FF_OTA_TXN_NONE ? phase : FF_OTA_TXN_TRANSFER;
+        return (!dock_staging && phase != FF_OTA_TXN_NONE) ? phase : FF_OTA_TXN_TRANSFER;
     }
     if (match) {
         if (cancel || phase == FF_OTA_TXN_NONE) {
@@ -668,7 +670,7 @@ esp_err_t ff_ota_cancel(const char *cmd_id, bool *reported)
     bool in_flight = false;
     esp_err_t rc = ESP_ERR_NOT_FOUND;
     portENTER_CRITICAL(&s_cancel_lock);
-    if (s_running && strcmp(cmd_id, s_running_cmd_id) == 0) {
+    if (s_running && !s_dock_staging && strcmp(cmd_id, s_running_cmd_id) == 0) {
         in_flight = true;
         if (s_phase == FF_OTA_TXN_APPLYING) {
             rc = ESP_ERR_INVALID_STATE;

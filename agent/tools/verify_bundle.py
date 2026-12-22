@@ -80,15 +80,8 @@ class BundleError(RuntimeError):
     """The bundle does not match its manifest, or carries the wrong posture."""
 
 
-def verify(bundle_dir: Path, *, production: bool = False) -> dict[str, Any]:
-    manifest_path = bundle_dir / "manifest.json"
-    if not manifest_path.is_file():
-        raise BundleError(f"no manifest in {bundle_dir} — run: just agent-build <target>")
-    manifest: dict[str, Any] = json.loads(manifest_path.read_text())
-
+def _verify_parts(bundle_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     for part in manifest["parts"]:
-        # `path` is always a bare filename by construction (make_manifest.py); refuse
-        # anything else rather than following it.
         if "/" in part["path"] or part["path"].startswith("."):
             raise BundleError(f"{part['name']}: manifest path {part['path']!r} is not a filename")
         blob = (bundle_dir / part["path"]).read_bytes()
@@ -101,15 +94,12 @@ def verify(bundle_dir: Path, *, production: bool = False) -> dict[str, Any]:
             raise BundleError(f"{part['name']}: sha256 mismatch (disk {digest[:12]}…)")
         print(f"  0x{part['offset']:06x}  {part['path']:<22} {part['size']:>8} B  ok")
 
-    app = next(part for part in manifest["parts"] if part["name"] == "app")
+    app: dict[str, Any] = next(part for part in manifest["parts"] if part["name"] == "app")
     if app["size"] > manifest["ota_slot_size"]:
         raise BundleError(
             f"app.bin is {app['size']} B but an OTA slot is {manifest['ota_slot_size']} B; "
             "this image could never be updated over the air"
         )
-
-    # Where the flasher writes per-board config. Absent means a board flashed from this
-    # bundle can never be told which server it belongs to.
     config = manifest.get("config_partition")
     if not isinstance(config, dict) or "offset" not in config:
         raise BundleError(
@@ -120,41 +110,43 @@ def verify(bundle_dir: Path, *, production: bool = False) -> dict[str, Any]:
         f"  0x{int(config['offset']):06x}  {config['label']!s:<22} "
         f"{int(config['size']):>8} B  config partition (written per board)"
     )
+    return app
 
-    # Build identity (S0-infra-3), recomputed rather than read. Both are optional: a
-    # bundle built before this landed is old, not broken, and refusing it here would stop
-    # `just agent-verify` on artefacts that are still perfectly flashable.
-    resolved_bytes = (bundle_dir / "sdkconfig.resolved").read_bytes()
+
+def _verify_build_identity(manifest: dict[str, Any], resolved_bytes: bytes) -> None:
     claimed_config = manifest.get("config_sha256")
     if claimed_config is None:
         print("  build identity: absent (bundle predates S0-infra-3)")
-    else:
-        actual_config = hashlib.sha256(resolved_bytes).hexdigest()
-        if actual_config != claimed_config:
-            raise BundleError(
-                f"config_sha256 mismatch: sdkconfig.resolved hashes to {actual_config[:12]}…, "
-                f"the manifest claims {str(claimed_config)[:12]}…"
-            )
-        # Recomputed from the manifest's own fields with the writer's function, so the
-        # digest cannot drift from what it claims to cover.
-        actual_digest = build_identity(manifest)
-        if actual_digest != manifest.get("build_digest"):
-            raise BundleError(
-                f"build_digest mismatch: recomputed {actual_digest[:12]}…, "
-                f"the manifest claims {str(manifest.get('build_digest'))[:12]}…"
-            )
-        print(f"  config_sha256 {actual_config}")
-        print(f"  build_digest  {actual_digest}  (recomputed, matches)")
+        return
+    actual_config = hashlib.sha256(resolved_bytes).hexdigest()
+    if actual_config != claimed_config:
+        raise BundleError(
+            f"config_sha256 mismatch: sdkconfig.resolved hashes to {actual_config[:12]}…, "
+            f"the manifest claims {str(claimed_config)[:12]}…"
+        )
+    actual_digest = build_identity(manifest)
+    if actual_digest != manifest.get("build_digest"):
+        raise BundleError(
+            f"build_digest mismatch: recomputed {actual_digest[:12]}…, "
+            f"the manifest claims {str(manifest.get('build_digest'))[:12]}…"
+        )
+    print(f"  config_sha256 {actual_config}")
+    print(f"  build_digest  {actual_digest}  (recomputed, matches)")
 
-    resolved = resolved_bytes.decode()
+
+def _verify_sdkconfig(resolved: str) -> None:
+    resolved_lines = resolved.splitlines()
     for option in REQUIRED_RESOLVED:
-        if option not in resolved.splitlines():
+        if option not in resolved_lines:
             raise BundleError(f"the BUILT config does not carry {option}")
     burned = FORBIDDEN_RESOLVED.findall(resolved)
     if burned:
         raise BundleError(f"the BUILT config enables an irreversible eFuse option: {burned}")
 
-    app_bytes = (bundle_dir / app["path"]).read_bytes()
+
+def _verify_signing_keys(
+    app_bytes: bytes, resolved_bytes: bytes, resolved: str, *, production: bool
+) -> None:
     found_dev_slots = [
         idx
         for idx, marker in enumerate(DEFAULT_DEV_SIGNING_PUBKEY_MARKERS)
@@ -168,25 +160,42 @@ def verify(bundle_dir: Path, *, production: bool = False) -> dict[str, Any]:
                 "custom FF_OTA_SIGNING_PUBKEY_PRIMARY_PEM and FF_OTA_SIGNING_PUBKEY_SECONDARY_PEM"
             )
         print("  signing key:  default dev P-256 ring (pass --production to require release keys)")
-    elif production:
-        if "# CONFIG_FF_OTA_REQUIRE_SIGNATURE is not set" in resolved or (
-            "CONFIG_FF_OTA_REQUIRE_SIGNATURE=n" in resolved.splitlines()
-        ):
-            raise BundleError(
-                "production bundle disables CONFIG_FF_OTA_REQUIRE_SIGNATURE in sdkconfig.resolved"
-            )
-        pem_blocks = set(
-            re.findall(
-                rb"-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]{40,}-----END PUBLIC KEY-----",
-                app_bytes,
-            )
+        return
+    if not production:
+        return
+    if "# CONFIG_FF_OTA_REQUIRE_SIGNATURE is not set" in resolved or (
+        "CONFIG_FF_OTA_REQUIRE_SIGNATURE=n" in resolved.splitlines()
+    ):
+        raise BundleError(
+            "production bundle disables CONFIG_FF_OTA_REQUIRE_SIGNATURE in sdkconfig.resolved"
         )
-        if len(pem_blocks) < 2:
-            raise BundleError(
-                f"production bundle app.bin embeds {len(pem_blocks)} distinct public key PEM "
-                "block(s); expected at least 2 (primary + secondary rotation ring)"
-            )
-        print(f"  signing key:  {len(pem_blocks)} distinct release P-256 PEM keys verified")
+    pem_blocks = set(
+        re.findall(
+            rb"-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]{40,}-----END PUBLIC KEY-----",
+            app_bytes,
+        )
+    )
+    if len(pem_blocks) < 2:
+        raise BundleError(
+            f"production bundle app.bin embeds {len(pem_blocks)} distinct public key PEM "
+            "block(s); expected at least 2 (primary + secondary rotation ring)"
+        )
+    print(f"  signing key:  {len(pem_blocks)} distinct release P-256 PEM keys verified")
+
+
+def verify(bundle_dir: Path, *, production: bool = False) -> dict[str, Any]:
+    manifest_path = bundle_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise BundleError(f"no manifest in {bundle_dir} — run: just agent-build <target>")
+    manifest: dict[str, Any] = json.loads(manifest_path.read_text())
+
+    app = _verify_parts(bundle_dir, manifest)
+    resolved_bytes = (bundle_dir / "sdkconfig.resolved").read_bytes()
+    _verify_build_identity(manifest, resolved_bytes)
+    resolved = resolved_bytes.decode()
+    _verify_sdkconfig(resolved)
+    app_bytes = (bundle_dir / app["path"]).read_bytes()
+    _verify_signing_keys(app_bytes, resolved_bytes, resolved, production=production)
 
     print(
         f"  {manifest['target']} / {manifest['chip_family']}"

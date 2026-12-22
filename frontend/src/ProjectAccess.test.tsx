@@ -605,4 +605,59 @@ describe('ProjectAccess', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Yes, delete boris' }))
     await waitFor(() => expect(userDeleted).toBe(true))
   })
+
+  it('disables self-service email edits for non-superadmin accounts (FC-3)', async () => {
+    let mePatchBody: Record<string, unknown> | null = null
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input?: unknown, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (url === '/v1/projects' && method === 'GET') {
+        return json({ projects: [{ id: '1', slug: 'default', name: 'Default', role: 'operator' }] })
+      }
+      if (url === '/v1/projects/default/members' && method === 'GET') return json({ members: [] })
+      if (url === '/v1/auth/tokens' && method === 'GET') return json({ tokens: [] })
+      if (url === '/v1/projects/default/secrets' && method === 'GET') {
+        return json({ secrets_rev: 0, secrets: [] })
+      }
+      if (url.startsWith('/v1/groups') && method === 'GET') return json({ groups: [] })
+      if (url === '/v1/auth/me' && method === 'PATCH') {
+        mePatchBody = JSON.parse(String(init?.body)) as Record<string, unknown>
+        return json({
+          subject: 'alice',
+          display_name: mePatchBody.display_name ?? null,
+          email: 'alice@example.com',
+          is_superadmin: false,
+          has_local_password: true,
+        })
+      }
+      return json({})
+    })
+
+    const nonAdminMe = {
+      ...me,
+      subject: 'alice',
+      email: 'alice@example.com',
+      display_name: 'Alice',
+      is_superadmin: false,
+      projects: [{ id: '1', slug: 'default', name: 'Default', role: 'operator' as const }],
+    }
+    render(
+      <ProjectAccess
+        me={nonAdminMe}
+        activeProject="default"
+        onSelectProject={vi.fn()}
+        onSessionExpired={vi.fn()}
+      />,
+    )
+    await userEvent.click(screen.getByRole('button', { name: /Project access & API tokens/i }))
+    expect(await screen.findByTestId('my-account-card')).toBeInTheDocument()
+    expect(screen.getByLabelText('My email')).toBeDisabled()
+
+    await userEvent.clear(screen.getByLabelText('My display name'))
+    await userEvent.type(screen.getByLabelText('My display name'), 'Alice Updated')
+    await userEvent.click(screen.getByRole('button', { name: 'Save my account' }))
+    await waitFor(() => expect(mePatchBody).not.toBeNull())
+    expect(mePatchBody).toEqual({ display_name: 'Alice Updated' })
+    expect('email' in mePatchBody!).toBe(false)
+  })
 })

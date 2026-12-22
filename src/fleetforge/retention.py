@@ -65,6 +65,11 @@ FAULT_MAX_ROWS_PER_DEVICE = 1_000
 # Used enrollment tokens are kept (`used_by_device_id` is enrollment provenance).
 TOKEN_RETENTION = dt.timedelta(days=90)
 
+# Opt-in MicroSurface v1 (`0023`): acked actions pruned after 30 days; idempotency keys
+# pruned after 7 days (`FC-9`). Guarded by `to_regclass` for pre-`0023` schemas.
+SURFACE_ACTION_RETENTION = dt.timedelta(days=30)
+SURFACE_IDEM_RETENTION = dt.timedelta(days=7)
+
 # `spec/prd.md` -> *Capacity*: Stored versions per platform: 20, oldest pruned; the
 # running and previous version are never pruned.
 MAX_VERSIONS_PER_PLATFORM = 20
@@ -77,6 +82,10 @@ _DELETE_LOGS_SQL = text("DELETE FROM device_logs WHERE logged_at <= :cutoff")
 _DELETE_TELEMETRY_SQL = text("DELETE FROM device_telemetry WHERE sample_at <= :cutoff")
 _DELETE_METRICS_SQL = text("DELETE FROM device_metrics WHERE sample_at <= :cutoff")
 _DELETE_FAULTS_SQL = text("DELETE FROM device_faults WHERE at <= :cutoff")
+_DELETE_SURFACE_IDEM_SQL = text("DELETE FROM surface_idem WHERE created_at <= :cutoff")
+_DELETE_SURFACE_ACTIONS_SQL = text(
+    "DELETE FROM surface_actions WHERE acked_at IS NOT NULL AND acked_at <= :cutoff"
+)
 
 _DELETE_ENROLLMENT_TOKENS_SQL = text(
     """
@@ -267,6 +276,8 @@ class SweepResult:
     tokens: int = 0
     artifact_versions: int = 0
     artifacts: int = 0
+    surface_actions: int = 0
+    surface_idem: int = 0
     orphan_sha256s: tuple[str, ...] = ()
 
     @property
@@ -280,6 +291,8 @@ class SweepResult:
             + self.tokens
             + self.artifact_versions
             + self.artifacts
+            + self.surface_actions
+            + self.surface_idem
         )
 
 
@@ -325,6 +338,20 @@ async def sweep(
     artifact_versions = _rowcount(
         await session.execute(_PRUNE_ARTIFACT_VERSIONS_SQL, {"version_cap": version_cap})
     )
+    surface_idem = 0
+    surface_actions = 0
+    if (await session.scalar(text("SELECT to_regclass('surface_idem')"))) is not None:
+        surface_idem = _rowcount(
+            await session.execute(
+                _DELETE_SURFACE_IDEM_SQL, {"cutoff": now - SURFACE_IDEM_RETENTION}
+            )
+        )
+    if (await session.scalar(text("SELECT to_regclass('surface_actions')"))) is not None:
+        surface_actions = _rowcount(
+            await session.execute(
+                _DELETE_SURFACE_ACTIONS_SQL, {"cutoff": now - SURFACE_ACTION_RETENTION}
+            )
+        )
     deleted_orphans: list[str] = []
     if prune_orphans and store is not None:
         # Two passes: pass 1 deletes orphan `user_firmware` rows (cascading their
@@ -358,5 +385,7 @@ async def sweep(
         tokens=tokens,
         artifact_versions=artifact_versions,
         artifacts=len(deleted_orphans),
+        surface_actions=surface_actions,
+        surface_idem=surface_idem,
         orphan_sha256s=tuple(deleted_orphans),
     )

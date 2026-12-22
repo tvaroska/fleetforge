@@ -149,16 +149,20 @@ def parse_public_key_ring(
 ) -> tuple[str, ...]:
     """Parse a `;`- or PEM-block-separated public key ring, ensuring >= 1 valid P-256 key.
 
-    When `raw_ring` is None or empty, falls back to `DEFAULT_PUBLIC_KEY_RING` (and prepends
-    the public key derived from `active_private_key` if it is not already in the ring).
+    When `raw_ring` is None or empty and `active_private_key` is set, derives the verify ring
+    strictly from `active_private_key` without appending committed development keys (`FC-5`).
+    Only falls back to `DEFAULT_PUBLIC_KEY_RING` when both `raw_ring` and `active_private_key`
+    are unset.
     """
     candidates: list[str] = []
     if raw_ring is None:
-        candidates.extend(DEFAULT_PUBLIC_KEY_RING)
+        if not active_private_key:
+            candidates.extend(DEFAULT_PUBLIC_KEY_RING)
     elif isinstance(raw_ring, str):
         stripped = raw_ring.strip()
         if not stripped:
-            candidates.extend(DEFAULT_PUBLIC_KEY_RING)
+            if not active_private_key:
+                candidates.extend(DEFAULT_PUBLIC_KEY_RING)
         elif "-----BEGIN PUBLIC KEY-----" in stripped:
             blocks = re.findall(
                 r"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----",
@@ -263,9 +267,10 @@ class SigningKeyRing:
         private_key: str | None = None,
         public_keys: str | Sequence[str] | None = None,
     ) -> SigningKeyRing:
-        using_default = public_keys is None or (
+        ring_empty = public_keys is None or (
             isinstance(public_keys, str) and not public_keys.strip()
         )
+        using_default = ring_empty and not private_key
         ring = parse_public_key_ring(public_keys, active_private_key=private_key)
         norm_priv = _normalize_pem(private_key) if private_key else None
         if norm_priv is not None:

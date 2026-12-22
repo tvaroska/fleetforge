@@ -346,7 +346,7 @@ class TestTheAnnounce:
         assert line.start() < init.index('"device_id %s"')
 
     def test_not_in_the_heartbeat(self) -> None:
-        body = _function_body(_code(FF_IDENTITY_C), "ff_identity_heartbeat_json")
+        body = _function_body(_code(read_c_family("ff_identity")), "ff_identity_heartbeat_json")
         assert "safe_mode" not in body
 
     def test_the_spec_example_has_no_safe_mode_key(self) -> None:

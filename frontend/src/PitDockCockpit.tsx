@@ -16,7 +16,7 @@
 //      `SN65HVD230 CAN Loopback`, `Shared NimBLE GATT ble_hs_synced()`) + locked
 //      `[Factory Full Flash (Locked 🔒)]` guard protecting `ff_sec` NVS keys.
 
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   ApiError,
   api,
@@ -147,6 +147,7 @@ function detectMeshSkew(nodes: MeshNode[]): {
 export function PitDockCockpit({
   devices,
   artifacts,
+  project,
   selectedDeviceId,
   onSelectDevice,
   onSynced,
@@ -160,7 +161,9 @@ export function PitDockCockpit({
 
   const [chosenDeviceId, setChosenDeviceId] = useState<string>('')
   const effectiveDeviceId =
-    chosenDeviceId ||
+    (chosenDeviceId && meshNodes.some((n) => n.device_id === chosenDeviceId)
+      ? chosenDeviceId
+      : '') ||
     (selectedDeviceId && meshNodes.some((n) => n.device_id === selectedDeviceId)
       ? selectedDeviceId
       : (meshNodes[0]?.device_id ?? ''))
@@ -174,6 +177,12 @@ export function PitDockCockpit({
   const [syncBusy, setSyncBusy] = useState<boolean>(false)
   const [syncError, setSyncError] = useState<string | null>(null)
   const [receipt, setReceipt] = useState<PitDockReceipt | null>(null)
+
+  useEffect(() => {
+    setChosenDeviceId('')
+    setReceipt(null)
+    setSyncError(null)
+  }, [project])
 
   const artifactList = useMemo(() => normalizeArtifacts(artifacts), [artifacts])
   const stageChoices = useMemo(

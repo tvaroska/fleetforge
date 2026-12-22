@@ -374,9 +374,40 @@ def steps_in_order(steps: Sequence[str], names: Sequence[str]) -> bool:
     return all(a < b for a, b in itertools.pairwise(firsts))
 
 
+def _find_safe_after(text: str, deferral: int) -> re.Match[str] | None:
+    if deferral < 0:
+        return None
+    for match in re.finditer(r"window: safe at millis (\d+)", text):
+        if match.start() > deferral:
+            return match
+    return None
+
+
+def _window_log_order_problems(
+    safe: re.Match[str] | None,
+    applying: re.Match[str] | None,
+    rebooting: re.Match[str] | None,
+    deferral: int,
+) -> list[str]:
+    problems: list[str] = []
+    if safe is None:
+        problems.append("no `window: safe at millis N` after the deferral")
+    elif int(safe.group(1)) % WINDOW_PERIOD_MS < WINDOW_UNSAFE_MS:
+        problems.append(f"the safe line's millis {safe.group(1)} is inside the unsafe stretch")
+    if applying is None or rebooting is None:
+        problems.append("no queued `state=applying` / `state=rebooting` for the stage")
+    elif safe is not None and applying.start() < safe.start():
+        problems.append("`state=applying` before the window opened")
+    elif rebooting.start() < applying.start():
+        problems.append("`state=rebooting` before `state=applying`")
+    if applying is not None and deferral >= 0 and applying.start() < deferral:
+        problems.append("`state=applying` before the deferral")
+    return problems
+
+
 def check_window_log(text: str, cmd_id: str, command_id: str) -> str:
     """Build W's console from the `apply` on: verify the reboot waited for the safe window."""
-    problems = []
+    problems: list[str] = []
     applying = re.search(rf"cmd_id={re.escape(cmd_id)} state=applying", text)
     rebooting = re.search(rf"cmd_id={re.escape(cmd_id)} state=rebooting", text)
     deferral = text.find(APPLY_WAITS_LINE.format(id=command_id, cmd=cmd_id))
@@ -387,23 +418,8 @@ def check_window_log(text: str, cmd_id: str, command_id: str) -> str:
         problems.append("no `the staged update ... waits for a safe window` line")
     if reboot_waits < 0:
         problems.append("no `the reboot waits for a safe window` line")
-    safe = None
-    for match in re.finditer(r"window: safe at millis (\d+)", text):
-        if deferral >= 0 and match.start() > deferral:
-            safe = match
-            break
-    if safe is None:
-        problems.append("no `window: safe at millis N` after the deferral")
-    elif int(safe.group(1)) % WINDOW_PERIOD_MS < WINDOW_UNSAFE_MS:
-        problems.append(f"the safe line's millis {safe.group(1)} is inside the unsafe stretch")
-    if applying is None or rebooting is None:
-        problems.append("no queued `state=applying` / `state=rebooting` for the stage")
-    elif safe is not None and applying.start() < safe.start():
-        problems.append("`state=applying` before the window opened")
-    elif applying is not None and rebooting is not None and rebooting.start() < applying.start():
-        problems.append("`state=rebooting` before `state=applying`")
-    if applying is not None and deferral >= 0 and applying.start() < deferral:
-        problems.append("`state=applying` before the deferral")
+    safe = _find_safe_after(text, deferral)
+    problems.extend(_window_log_order_problems(safe, applying, rebooting, deferral))
     if problems:
         raise QuickstartError("build W's console: " + "; ".join(problems))
     assert safe is not None  # noqa: S101 - verified above when problems is empty
@@ -431,6 +447,14 @@ def confirmed_breach(row: dict[str, Any] | None, cmd_id: str, version_r: str) ->
     return None
 
 
+def _rollback_fw_problem(fw_version: Any, version_b: str, version_r: str) -> str | None:
+    if fw_version == version_r:
+        return f"fw_version is the broken build {version_r}: the board stayed on it (P0, CRITICAL)"
+    if fw_version != version_b:
+        return f"fw_version {fw_version!r}, wanted the previous build {version_b}"
+    return None
+
+
 def check_rollback_row(
     row: dict[str, Any] | None,
     cmd_id: str,
@@ -445,25 +469,27 @@ def check_rollback_row(
     deploy = _deploy_of(row)
     steps = _step_states(deploy)
     fw_version = (row or {}).get("fw_version")
-    problems = []
-    if deploy.get("cmd_id") != cmd_id:
-        problems.append(f"deploy.cmd_id {deploy.get('cmd_id')!r} is not {cmd_id}")
-    if deploy.get("state") != "rolled_back":
-        problems.append(f"deploy.state {deploy.get('state')!r}, wanted rolled_back")
-    if deploy.get("is_terminal") is not True:
-        problems.append(f"is_terminal {deploy.get('is_terminal')!r}")
-    if fw_version == version_r:
-        problems.append(
-            f"fw_version is the broken build {version_r}: the board stayed on it (P0, CRITICAL)"
-        )
-    elif fw_version != version_b:
-        problems.append(f"fw_version {fw_version!r}, wanted the previous build {version_b}")
-    if "confirming" not in steps:
-        problems.append("no `confirming` step: R never ran our code under the confirm timer")
-    if "rolled_back" not in steps:
-        problems.append("no `rolled_back` step")
-    if expected_detail not in str(deploy.get("detail") or ""):
-        problems.append(f"detail {deploy.get('detail')!r} does not name {expected_detail!r}")
+    checks: tuple[tuple[bool, str], ...] = (
+        (deploy.get("cmd_id") != cmd_id, f"deploy.cmd_id {deploy.get('cmd_id')!r} is not {cmd_id}"),
+        (
+            deploy.get("state") != "rolled_back",
+            f"deploy.state {deploy.get('state')!r}, wanted rolled_back",
+        ),
+        (deploy.get("is_terminal") is not True, f"is_terminal {deploy.get('is_terminal')!r}"),
+        (
+            "confirming" not in steps,
+            "no `confirming` step: R never ran our code under the confirm timer",
+        ),
+        ("rolled_back" not in steps, "no `rolled_back` step"),
+        (
+            expected_detail not in str(deploy.get("detail") or ""),
+            f"detail {deploy.get('detail')!r} does not name {expected_detail!r}",
+        ),
+    )
+    problems = [msg for failed, msg in checks if failed]
+    fw_problem = _rollback_fw_problem(fw_version, version_b, version_r)
+    if fw_problem is not None:
+        problems.append(fw_problem)
     if problems:
         raise QuickstartError("the broken build's final row: " + "; ".join(problems))
     return (

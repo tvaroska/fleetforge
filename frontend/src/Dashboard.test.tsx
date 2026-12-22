@@ -5,7 +5,7 @@ import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Dashboard } from './Dashboard'
-import { type DeviceSummary } from './api'
+import { api, type DeviceSummary } from './api'
 import { type EventSourceLike } from './fleet'
 import { type BoardFlasher, type FlasherFactory } from './flasher'
 
@@ -961,6 +961,196 @@ describe('Dashboard', () => {
 
       await userEvent.click(within(drawer).getByText(/Offline Radio Lockout/i))
       await waitFor(() => expect(drawer.open).toBe(false))
+    })
+
+    it('resets armed UploadedBuilds confirmation on group change and propagates 401 on listGroups (FE-6)', async () => {
+      const deployCalls: Array<Record<string, unknown>> = []
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input?: unknown, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/v1/artifact') {
+          return json({
+            artifacts: [
+              {
+                target: 'esp32c6',
+                version: '1.5.0',
+                sha256: 'a'.repeat(64),
+                size_bytes: 200_000,
+                partition_layout: 'ab-4m-v1',
+                created_at: '2026-10-09T10:00:00Z',
+              },
+            ],
+          })
+        }
+        if (url === '/v1/devices') return json({ devices: [device()], arrivals: [] })
+        if (url === '/v1/partition-profiles') return json({ profiles: [] })
+        if (url === '/v1/enrollment-tokens') return json({ tokens: [] })
+        if (url === '/v1/agent/manifest') return json(agentManifest)
+        if (url.startsWith('/v1/groups')) {
+          return json({
+            groups: [
+              { id: 'g-canary', project_id: 'p1', name: 'canary', description: null, created_at: '', updated_at: '' },
+              { id: 'g-prod', project_id: 'p1', name: 'prod', description: null, created_at: '', updated_at: '' },
+            ],
+          })
+        }
+        if (url === '/v1/projects/default/deploy' && init?.method === 'POST') {
+          deployCalls.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+          return json({ deployed: [], skipped: {} }, 202)
+        }
+        return json({})
+      })
+
+      renderDashboard()
+      await userEvent.click(screen.getByTestId('tab-builds'))
+      const row = await within(screen.getByTestId('uploaded-builds')).findByTestId('uploaded-build-row')
+      await userEvent.selectOptions(within(row).getByLabelText('Target group'), 'g-canary')
+      await userEvent.click(within(row).getByRole('button', { name: /^deploy all$/i }))
+      expect(within(row).getByTestId('confirm-deploy-all-btn')).toBeInTheDocument()
+
+      // Changing target group invalidates the armed confirmation so stale g-canary cannot submit.
+      await userEvent.selectOptions(within(row).getByLabelText('Target group'), 'g-prod')
+      expect(within(row).queryByTestId('confirm-deploy-all-btn')).not.toBeInTheDocument()
+      expect(deployCalls).toHaveLength(0)
+
+      // 401 from listGroups expires session instead of being swallowed.
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input?: unknown) => {
+        const url = String(input)
+        if (url.startsWith('/v1/groups')) {
+          return new Response(JSON.stringify({ detail: 'expired' }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (url === '/v1/devices') return json({ devices: [], arrivals: [] })
+        if (url === '/v1/artifact') return json({ artifacts: [] })
+        if (url === '/v1/partition-profiles') return json({ profiles: [] })
+        if (url === '/v1/enrollment-tokens') return json({ tokens: [] })
+        if (url === '/v1/agent/manifest') return json(agentManifest)
+        return json({})
+      })
+      const expire401 = vi.fn()
+      render(
+        <Dashboard
+          me={{ token_id: 't', subject: 'admin' } as never}
+          expire={expire401}
+          signOut={vi.fn()}
+          health={health}
+          ui={ui}
+          createEventSource={vi.fn(
+            (): EventSourceLike => ({
+              readyState: 0,
+              close: () => {},
+              onopen: null,
+              onmessage: null,
+              onerror: null,
+            }),
+          )}
+        />,
+      )
+      await waitFor(() => expect(expire401).toHaveBeenCalled())
+    })
+
+    it('resets PitDockCockpit selected board when switching projects or device lists (FE-6)', async () => {
+      const dockSyncSpy = vi.spyOn(api, 'dockSync').mockResolvedValue({
+        device_id: 'bbbb00000002',
+        link_type: 'dock',
+        fw_version: '2.0.0',
+        statuses_recorded: 0,
+        telemetry_batches_recorded: 0,
+        log_batches_recorded: 0,
+        device: device({ device_id: 'bbbb00000002' }),
+      })
+      const boardA1 = device({ device_id: 'aaaa00000001', name: 'alpha-1', link_type: 'dock' })
+      const boardA2 = device({ device_id: 'aaaa00000002', name: 'alpha-2', link_type: 'dock' })
+      const boardB1 = device({ device_id: 'bbbb00000002', name: 'beta-1', link_type: 'dock' })
+
+      const { PitDockCockpit } = await import('./PitDockCockpit')
+      const { rerender } = render(
+        <PitDockCockpit devices={[boardA1, boardA2]} project="alpha" />,
+      )
+      await userEvent.selectOptions(screen.getByTestId('dock-device-select'), 'aaaa00000002')
+      expect(screen.getByTestId('dock-device-select')).toHaveValue('aaaa00000002')
+
+      rerender(<PitDockCockpit devices={[boardB1]} project="beta" />)
+      expect(screen.getByTestId('dock-device-select')).toHaveValue('bbbb00000002')
+
+      await userEvent.click(screen.getByTestId('dock-generate-sample'))
+      await userEvent.click(screen.getByTestId('dock-sync-submit'))
+      await waitFor(() => expect(dockSyncSpy).toHaveBeenCalledWith('bbbb00000002', expect.any(Object)))
+    })
+
+    it('refreshes Dashboard groups list when a group is created in Access (FE-6)', async () => {
+      let groupListCalls = 0
+      const groupsData: Array<Record<string, unknown>> = []
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input?: unknown, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method ?? 'GET'
+        if (url === '/v1/devices') return json({ devices: [device()], arrivals: [] })
+        if (url === '/v1/artifact') return json({ artifacts: [] })
+        if (url === '/v1/partition-profiles') return json({ profiles: [] })
+        if (url === '/v1/enrollment-tokens') return json({ tokens: [] })
+        if (url === '/v1/agent/manifest') return json(agentManifest)
+        if (url === '/v1/projects' && method === 'GET') {
+          return json({ projects: [{ id: '1', slug: 'default', name: 'Default', role: 'owner' }] })
+        }
+        if (url === '/v1/projects/default/members' && method === 'GET') return json({ members: [] })
+        if (url === '/v1/auth/tokens' && method === 'GET') return json({ tokens: [] })
+        if (url === '/v1/projects/default/secrets' && method === 'GET') {
+          return json({ secrets_rev: 0, secrets: [] })
+        }
+        if (url === '/v1/users' && method === 'GET') return json({ users: [] })
+        if (url.startsWith('/v1/groups') && method === 'GET') {
+          groupListCalls += 1
+          return json({ groups: [...groupsData] })
+        }
+        if (url.startsWith('/v1/groups') && method === 'POST') {
+          groupsData.push({
+            id: 'g-new',
+            project_id: '1',
+            name: 'staging',
+            description: null,
+            created_at: '',
+            updated_at: '',
+          })
+          return json(groupsData[0], 201)
+        }
+        return json({})
+      })
+
+      render(
+        <Dashboard
+          me={
+            {
+              token_id: 't',
+              subject: 'admin',
+              is_superadmin: true,
+              projects: [{ id: '1', slug: 'default', name: 'Default', role: 'owner' }],
+            } as never
+          }
+          expire={vi.fn()}
+          signOut={vi.fn()}
+          health={health}
+          ui={ui}
+          createEventSource={vi.fn(
+            (): EventSourceLike => ({
+              readyState: 0,
+              close: () => {},
+              onopen: null,
+              onmessage: null,
+              onerror: null,
+            }),
+          )}
+        />,
+      )
+      await waitFor(() => expect(groupListCalls).toBeGreaterThanOrEqual(1))
+      const callsBefore = groupListCalls
+
+      await userEvent.click(screen.getByTestId('tab-access'))
+      const nameInput = await screen.findByLabelText('Group name')
+      await userEvent.type(nameInput, 'staging')
+      await userEvent.click(screen.getByRole('button', { name: 'Create group' }))
+
+      await waitFor(() => expect(groupListCalls).toBeGreaterThan(callsBefore + 1))
     })
   })
 })

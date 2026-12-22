@@ -72,6 +72,10 @@ export const POWER_CLASSES = ['always_on', 'sleepy'] as const
 export const MAX_NETWORKS = 4
 export const MAX_SSID_BYTES = 32
 export const MAX_PSK_BYTES = 64
+export const MAX_URI_BYTES = 159
+export const MAX_TOKEN_BYTES = 127
+export const MAX_NTP_BYTES = 63
+export const MAX_HB_S = 86400
 
 /** The first agent that reads `nets`. Older agents join network 1 only. */
 export const NETS_MIN_AGENT = '0.4.6'
@@ -261,8 +265,23 @@ export function validateFfCfg(fields: FfCfgFields): void {
         '(422) and presence has no 2.5x window to compute from',
     )
   }
-  if (fields.hb_s !== undefined && !(Number(fields.hb_s) > 0)) {
-    throw new FfCfgError('the heartbeat interval must be positive')
+  if (fields.hb_s !== undefined) {
+    const hb = Number(fields.hb_s)
+    if (!Number.isInteger(hb) || hb < 1 || hb > MAX_HB_S) {
+      throw new FfCfgError(`the heartbeat interval must be an integer between 1 and ${MAX_HB_S}`)
+    }
+  }
+  for (const [key, limit] of [
+    ['api_base', MAX_URI_BYTES],
+    ['mqtt_uri', MAX_URI_BYTES],
+    ['token', MAX_TOKEN_BYTES],
+    ['ntp', MAX_NTP_BYTES],
+  ] as const) {
+    const value: unknown = fields[key]
+    if (value === undefined) continue
+    if (typeof value !== 'string' || utf8Length(value) > limit) {
+      throw new FfCfgError(`${key} is over ${limit} bytes (UTF-8)`)
+    }
   }
   validateNetworks(fields)
   for (const [scheme, key] of [

@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Sequence
 from typing import Any, Protocol
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -46,12 +46,15 @@ class SurfaceStore(Protocol):
         updated_by: str | None = None,
     ) -> SurfaceRecord: ...
 
-    async def get_surface(self, device_id: str) -> SurfaceRecord | None: ...
+    async def get_surface(
+        self, device_id: str, *, project_id: uuid.UUID
+    ) -> SurfaceRecord | None: ...
 
     async def submit_action(
         self,
         *,
         device_id: str,
+        project_id: uuid.UUID,
         idem_key: str,
         gen: int,
         verb: str,
@@ -63,6 +66,7 @@ class SurfaceStore(Protocol):
         self,
         device_id: str,
         *,
+        project_id: uuid.UUID,
         include_acked: bool = False,
         limit: int = 100,
     ) -> list[SurfaceActionRecord]: ...
@@ -72,8 +76,26 @@ class SurfaceStore(Protocol):
         device_id: str,
         action_ids: Sequence[uuid.UUID],
         *,
+        project_id: uuid.UUID,
         acked_by: str | None = None,
     ) -> int: ...
+
+    async def purge_device(self, device_id: str) -> None: ...
+
+
+async def purge_device_surfaces(session: AsyncSession, device_id: str) -> None:
+    """Purge MicroSurface v1 rows (`device_surfaces`, `surface_idem`, `surface_actions`) for `device_id`.
+
+    Deletes `device_surfaces` first so concurrent `submit_action` transactions holding a
+    `DeviceSurface` `FOR UPDATE` lock commit before `surface_idem`/`surface_actions` are purged.
+    No-op when the optional `0023` tables have not been migrated (`FF_SURFACES_ENABLED=false`).
+    """
+    has_surfaces = await session.scalar(text("SELECT to_regclass('device_surfaces')"))
+    if has_surfaces is None:
+        return
+    await session.execute(delete(DeviceSurface).where(DeviceSurface.device_id == device_id))
+    await session.execute(delete(SurfaceIdem).where(SurfaceIdem.device_id == device_id))
+    await session.execute(delete(SurfaceAction).where(SurfaceAction.device_id == device_id))
 
 
 def _record_from_row(row: DeviceSurface, *, changed: bool = False) -> SurfaceRecord:
@@ -155,6 +177,22 @@ class PostgresSurfaceStore:
             )
             now = now_utc()
             if existing is None:
+                stale_action_ids = select(SurfaceAction.id).where(
+                    SurfaceAction.device_id == device_id,
+                    SurfaceAction.project_id != project_id,
+                )
+                await session.execute(
+                    delete(SurfaceIdem).where(
+                        SurfaceIdem.device_id == device_id,
+                        SurfaceIdem.action_id.in_(stale_action_ids),
+                    )
+                )
+                await session.execute(
+                    delete(SurfaceAction).where(
+                        SurfaceAction.device_id == device_id,
+                        SurfaceAction.project_id != project_id,
+                    )
+                )
                 row = DeviceSurface(
                     device_id=device_id,
                     project_id=project_id,
@@ -187,6 +225,26 @@ class PostgresSurfaceStore:
                     await session.commit()
                     return record
 
+            if existing.project_id != project_id:
+                await session.execute(delete(SurfaceIdem).where(SurfaceIdem.device_id == device_id))
+                await session.execute(
+                    delete(SurfaceAction).where(SurfaceAction.device_id == device_id)
+                )
+                existing.project_id = project_id
+                existing.gen = 1
+                existing.etag = new_etag
+                existing.title = normalized_doc.title
+                existing.refresh_s = normalized_doc.refresh_s
+                existing.ui_readonly = normalized_doc.ui_readonly
+                existing.payload = payload
+                existing.source_protocol = source_protocol
+                existing.updated_by = updated_by
+                existing.created_at = now
+                existing.updated_at = now
+                record = _record_from_row(existing, changed=True)
+                await session.commit()
+                return record
+
             # Visual-content ETag match keeps `gen` stable so unchanged polls do not invalidate actions.
             if existing.etag == new_etag:
                 existing.project_id = project_id
@@ -213,9 +271,14 @@ class PostgresSurfaceStore:
             await session.commit()
             return record
 
-    async def get_surface(self, device_id: str) -> SurfaceRecord | None:
+    async def get_surface(self, device_id: str, *, project_id: uuid.UUID) -> SurfaceRecord | None:
         async with self._sessionmaker() as session:
-            row = await session.get(DeviceSurface, device_id)
+            row = await session.scalar(
+                select(DeviceSurface).where(
+                    DeviceSurface.device_id == device_id,
+                    DeviceSurface.project_id == project_id,
+                )
+            )
             if row is None:
                 return None
             return _record_from_row(row, changed=False)
@@ -224,6 +287,7 @@ class PostgresSurfaceStore:
         self,
         *,
         device_id: str,
+        project_id: uuid.UUID,
         idem_key: str,
         gen: int,
         verb: str,
@@ -246,7 +310,12 @@ class PostgresSurfaceStore:
                 .with_for_update(key_share=True)
             )
             surface_row = await session.scalar(
-                select(DeviceSurface).where(DeviceSurface.device_id == device_id).with_for_update()
+                select(DeviceSurface)
+                .where(
+                    DeviceSurface.device_id == device_id,
+                    DeviceSurface.project_id == project_id,
+                )
+                .with_for_update()
             )
             if surface_row is None:
                 raise SurfaceNotFoundError(f"no surface for device {device_id}")
@@ -255,7 +324,7 @@ class PostgresSurfaceStore:
             seen = await session.get(SurfaceIdem, (device_id, clean_idem))
             if seen is not None:
                 prior = await session.get(SurfaceAction, seen.action_id)
-                if prior is not None:
+                if prior is not None and prior.project_id == project_id:
                     return ActionSubmitResult(
                         action=_action_record_from_row(prior),
                         deduplicated=True,
@@ -305,7 +374,7 @@ class PostgresSurfaceStore:
                 seen_retry = await session.get(SurfaceIdem, (device_id, clean_idem))
                 if seen_retry is not None:
                     prior_retry = await session.get(SurfaceAction, seen_retry.action_id)
-                    if prior_retry is not None:
+                    if prior_retry is not None and prior_retry.project_id == project_id:
                         return ActionSubmitResult(
                             action=_action_record_from_row(prior_retry),
                             deduplicated=True,
@@ -313,6 +382,7 @@ class PostgresSurfaceStore:
                 prior_by_key = await session.scalar(
                     select(SurfaceAction).where(
                         SurfaceAction.device_id == device_id,
+                        SurfaceAction.project_id == project_id,
                         SurfaceAction.idem_key == clean_idem,
                     )
                 )
@@ -334,12 +404,16 @@ class PostgresSurfaceStore:
         self,
         device_id: str,
         *,
+        project_id: uuid.UUID,
         include_acked: bool = False,
         limit: int = 100,
     ) -> list[SurfaceActionRecord]:
         capped = max(1, min(limit, 200))
         async with self._sessionmaker() as session:
-            stmt = select(SurfaceAction).where(SurfaceAction.device_id == device_id)
+            stmt = select(SurfaceAction).where(
+                SurfaceAction.device_id == device_id,
+                SurfaceAction.project_id == project_id,
+            )
             if not include_acked:
                 stmt = stmt.where(SurfaceAction.acked_at.is_(None))
             stmt = stmt.order_by(SurfaceAction.created_at.asc(), SurfaceAction.id.asc()).limit(
@@ -353,6 +427,7 @@ class PostgresSurfaceStore:
         device_id: str,
         action_ids: Sequence[uuid.UUID],
         *,
+        project_id: uuid.UUID,
         acked_by: str | None = None,
     ) -> int:
         ids = list(dict.fromkeys(action_ids))
@@ -364,6 +439,7 @@ class PostgresSurfaceStore:
                 update(SurfaceAction)
                 .where(
                     SurfaceAction.device_id == device_id,
+                    SurfaceAction.project_id == project_id,
                     SurfaceAction.id.in_(ids),
                     SurfaceAction.acked_at.is_(None),
                 )
@@ -371,6 +447,11 @@ class PostgresSurfaceStore:
             )
             await session.commit()
             return int(getattr(result, "rowcount", 0) or 0)
+
+    async def purge_device(self, device_id: str) -> None:
+        async with self._sessionmaker() as session:
+            await purge_device_surfaces(session, device_id)
+            await session.commit()
 
 
 class MemorySurfaceStore:
@@ -397,6 +478,9 @@ class MemorySurfaceStore:
         new_etag = compute_visual_etag(normalized_doc)
         now = now_utc()
         existing = self._surfaces.get(device_id)
+        if existing is not None and existing.project_id != project_id:
+            await self.purge_device(device_id)
+            existing = None
         if existing is None:
             record = SurfaceRecord(
                 device_id=device_id,
@@ -444,9 +528,9 @@ class MemorySurfaceStore:
         self._surfaces[device_id] = record
         return record
 
-    async def get_surface(self, device_id: str) -> SurfaceRecord | None:
+    async def get_surface(self, device_id: str, *, project_id: uuid.UUID) -> SurfaceRecord | None:
         rec = self._surfaces.get(device_id)
-        if rec is None:
+        if rec is None or rec.project_id != project_id:
             return None
         return SurfaceRecord(
             device_id=rec.device_id,
@@ -465,6 +549,7 @@ class MemorySurfaceStore:
         self,
         *,
         device_id: str,
+        project_id: uuid.UUID,
         idem_key: str,
         gen: int,
         verb: str,
@@ -479,14 +564,14 @@ class MemorySurfaceStore:
             params=params,
         )
         surface = self._surfaces.get(device_id)
-        if surface is None:
+        if surface is None or surface.project_id != project_id:
             raise SurfaceNotFoundError(f"no surface for device {device_id}")
 
         prior_id = self._idem.get((device_id, clean_idem))
         if prior_id is not None:
-            return ActionSubmitResult(
-                action=_clone_action_record(self._actions[prior_id]), deduplicated=True
-            )
+            prior = self._actions.get(prior_id)
+            if prior is not None and prior.project_id == project_id:
+                return ActionSubmitResult(action=_clone_action_record(prior), deduplicated=True)
 
         if surface.document.ui_readonly:
             raise SurfaceReadOnlyError("surface is read-only")
@@ -522,6 +607,7 @@ class MemorySurfaceStore:
         self,
         device_id: str,
         *,
+        project_id: uuid.UUID,
         include_acked: bool = False,
         limit: int = 100,
     ) -> list[SurfaceActionRecord]:
@@ -529,7 +615,8 @@ class MemorySurfaceStore:
         candidates = [
             self._actions[aid]
             for aid in self._device_actions.get(device_id, ())
-            if include_acked or self._actions[aid].acked_at is None
+            if self._actions[aid].project_id == project_id
+            and (include_acked or self._actions[aid].acked_at is None)
         ]
         candidates.sort(key=lambda act: (act.created_at, act.id))
         return [_clone_action_record(act) for act in candidates[:capped]]
@@ -539,13 +626,19 @@ class MemorySurfaceStore:
         device_id: str,
         action_ids: Sequence[uuid.UUID],
         *,
+        project_id: uuid.UUID,
         acked_by: str | None = None,
     ) -> int:
         now = now_utc()
         acked = 0
         for aid in dict.fromkeys(action_ids):
             act = self._actions.get(aid)
-            if act is None or act.device_id != device_id or act.acked_at is not None:
+            if (
+                act is None
+                or act.device_id != device_id
+                or act.project_id != project_id
+                or act.acked_at is not None
+            ):
                 continue
             self._actions[aid] = SurfaceActionRecord(
                 id=act.id,
@@ -562,3 +655,10 @@ class MemorySurfaceStore:
             )
             acked += 1
         return acked
+
+    async def purge_device(self, device_id: str) -> None:
+        self._surfaces.pop(device_id, None)
+        for aid in self._device_actions.pop(device_id, ()):
+            self._actions.pop(aid, None)
+        for key in [k for k in self._idem if k[0] == device_id]:
+            self._idem.pop(key, None)

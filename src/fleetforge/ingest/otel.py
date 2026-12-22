@@ -105,18 +105,30 @@ def _get_env_otel_client() -> httpx.AsyncClient:
 
 async def close_otel_client() -> None:
     """Close the shared `httpx.AsyncClient` instances on ingestor shutdown."""
-    global _otel_client, _env_otel_client
+    global _otel_client, _env_otel_client, _otel_queue
     if _otel_client is not None and not _otel_client.is_closed:
         await _otel_client.aclose()
     _otel_client = None
     if _env_otel_client is not None and not _env_otel_client.is_closed:
         await _env_otel_client.aclose()
     _env_otel_client = None
+    _otel_queue = None
 
 
 def get_otel_queue() -> asyncio.Queue[OtelExportBatch]:
     """Return the bounded async queue for background OTLP/HTTP exports."""
     global _otel_queue
+    if _otel_queue is not None:
+        bound_loop = getattr(_otel_queue, "_loop", None)
+        if bound_loop is not None:
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if bound_loop.is_closed() or (
+                running_loop is not None and bound_loop is not running_loop
+            ):
+                _otel_queue = None
     if _otel_queue is None:
         _otel_queue = asyncio.Queue(maxsize=OTEL_QUEUE_MAX)
     return _otel_queue
@@ -172,7 +184,7 @@ async def send_otel_batch(batch: OtelExportBatch) -> bool:
             )
             return False
         return True
-    except httpx.HTTPError:
+    except (httpx.HTTPError, UnicodeEncodeError, ValueError):
         logger.warning(
             "otel %s export failed for device %s",
             batch.signal,
@@ -206,6 +218,15 @@ async def otel_export_loop() -> None:
         batch = await queue.get()
         try:
             await send_otel_batch(batch)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "otel %s export raised unexpected error for device %s",
+                batch.signal,
+                batch.device_id,
+                exc_info=True,
+            )
         finally:
             queue.task_done()
 
@@ -224,6 +245,18 @@ _SEVERITY_MAP: dict[str, tuple[int, str]] = {
 }
 
 
+def _validate_ascii_header_entry(key: str, value: str) -> tuple[str, str]:
+    clean_k = key.strip()
+    clean_v = value.strip()
+    if not clean_k or not clean_k.isascii():
+        raise ValueError("otel_headers keys must be non-empty ASCII header names")
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch == ":" for ch in clean_k):
+        raise ValueError(f"otel_headers key {clean_k!r} contains invalid HTTP header characters")
+    if not clean_v.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean_v):
+        raise ValueError(f"otel_headers value for {clean_k!r} must be printable ASCII")
+    return clean_k, clean_v
+
+
 def parse_otel_headers(raw: str | None) -> dict[str, str]:
     """Parse OTLP headers from JSON object, newline/comma `Key: Value`, or `Key=Value` format."""
     if not raw or not raw.strip():
@@ -233,7 +266,12 @@ def parse_otel_headers(raw: str | None) -> dict[str, str]:
         try:
             parsed = json.loads(text)
             if isinstance(parsed, dict):
-                return {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(k).strip()}
+                out: dict[str, str] = {}
+                for k, v in parsed.items():
+                    if str(k).strip():
+                        ck, cv = _validate_ascii_header_entry(str(k), str(v))
+                        out[ck] = cv
+                return out
         except json.JSONDecodeError:
             pass
     headers: dict[str, str] = {}
@@ -249,8 +287,22 @@ def parse_otel_headers(raw: str | None) -> dict[str, str]:
         else:
             continue
         if k.strip():
-            headers[k.strip()] = v.strip()
+            ck, cv = _validate_ascii_header_entry(k, v)
+            headers[ck] = cv
     return headers
+
+
+def validate_otel_headers_text(raw: str | None) -> str | None:
+    """Normalize and validate raw OTel header input for API schema persistence (`FC-6`)."""
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    if not stripped.isascii():
+        raise ValueError("otel_headers must contain ASCII characters only")
+    parse_otel_headers(stripped)
+    return stripped
 
 
 def _resolve_endpoint(base_url: str, signal_suffix: str) -> str:
@@ -511,10 +563,20 @@ async def _resolve_project_otel_with_source(
         endpoint = env_endpoint
         raw_headers = env_headers
 
+    parsed_headers: dict[str, str] = {}
+    if endpoint:
+        try:
+            parsed_headers = parse_otel_headers(raw_headers)
+        except ValueError as exc:
+            logger.error(
+                "device %s: invalid OTel headers (%s); skipping OTel export",
+                device.device_id,
+                exc,
+            )
+            return None
+
     result: _ProjectOtelResolved | None = (
-        (project_slug, endpoint, parse_otel_headers(raw_headers), is_project_configured)
-        if endpoint
-        else None
+        (project_slug, endpoint, parsed_headers, is_project_configured) if endpoint else None
     )
     invalidate_project_otel_cache(project_id)
     _project_otel_cache[cache_key] = (now_mono + OTEL_PROJECT_CACHE_TTL_S, result)

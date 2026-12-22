@@ -225,10 +225,16 @@ def _log_startup_warnings(settings: Settings | None) -> None:
             "SELECT device_id FROM devices WHERE broker_provisioned_at IS NULL.",
         ),
         (
-            not settings.artifact_signing_public_keys,
+            not settings.artifact_signing_public_keys and not settings.artifact_signing_key,
             "ARTIFACT_SIGNING_PUBLIC_KEYS is not set: signature verification uses the "
             "built-in R6 development public key ring. Mint a production key pair with "
             "`just signing-key keygen` and configure ARTIFACT_SIGNING_PUBLIC_KEYS.",
+        ),
+        (
+            bool(settings.artifact_signing_key) and not settings.artifact_signing_public_keys,
+            "ARTIFACT_SIGNING_KEY is set without ARTIFACT_SIGNING_PUBLIC_KEYS: only 1 signing "
+            "public key is active (derived from ARTIFACT_SIGNING_KEY); add a secondary key in "
+            "ARTIFACT_SIGNING_PUBLIC_KEYS for zero-downtime key rotation.",
         ),
         (
             surface_memory_budget_gap(settings) is not None,

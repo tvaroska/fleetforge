@@ -295,4 +295,33 @@ describe('DeployPolicyCard', () => {
     )
     await waitFor(() => expect(onSessionExpired).toHaveBeenCalledTimes(1))
   })
+
+  it('clears selected cohort rings when switching projects (FE-6)', async () => {
+    vi.spyOn(api, 'listPolicies').mockResolvedValue({ policies: [] })
+    const { rerender } = render(
+      <DeployPolicyCard
+        projectSlug="proj-a"
+        active={true}
+        groups={GROUPS}
+        onDeployed={() => {}}
+        onSessionExpired={() => {}}
+      />,
+    )
+    await waitFor(() => expect(screen.getByTestId('policy-empty')).toBeInTheDocument())
+    fireEvent.change(screen.getByLabelText('Add cohort ring'), { target: { value: GROUPS[0]!.id } })
+    expect(screen.getByTestId('selected-policy-rings')).toBeInTheDocument()
+
+    rerender(
+      <DeployPolicyCard
+        projectSlug="proj-b"
+        active={true}
+        groups={[]}
+        onDeployed={() => {}}
+        onSessionExpired={() => {}}
+      />,
+    )
+    await waitFor(() =>
+      expect(screen.queryByTestId('selected-policy-rings')).not.toBeInTheDocument(),
+    )
+  })
 })

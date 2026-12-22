@@ -143,6 +143,7 @@ def _first_present(*values: Any) -> Any:
 
 
 MAX_COMPONENT_VISITS = 256
+MAX_COMPONENT_DEPTH = 64
 MAX_TEMPLATE_ITEMS = MAX_BLOCKS * 2
 
 
@@ -205,9 +206,12 @@ def _walk_component(
     title_slot: list[str],
     subtitle_slot: list[str],
     id_suffix: str = "",
+    depth: int = 0,
 ) -> None:
     if comp_id in visited or len(blocks) >= MAX_BLOCKS:
         return
+    if depth > MAX_COMPONENT_DEPTH:
+        raise SurfaceValidationError("A2UI component nesting depth exceeds limit")
     visits[0] += 1
     if visits[0] > MAX_COMPONENT_VISITS:
         raise SurfaceValidationError("A2UI component graph exceeds traversal budget")
@@ -240,6 +244,7 @@ def _walk_component(
                     title_slot=title_slot,
                     subtitle_slot=subtitle_slot,
                     id_suffix=f"{id_suffix}{item_suffix}",
+                    depth=depth + 1,
                 )
         for child_id in _child_ids_of(props):
             _walk_component(
@@ -253,6 +258,7 @@ def _walk_component(
                 title_slot=title_slot,
                 subtitle_slot=subtitle_slot,
                 id_suffix=id_suffix,
+                depth=depth + 1,
             )
         return
 
@@ -420,6 +426,7 @@ def _walk_component(
                     title_slot=title_slot,
                     subtitle_slot=subtitle_slot,
                     id_suffix=id_suffix,
+                    depth=depth + 1,
                 )
             return
         c_heading, c_body, c_meta, c_verbs, c_spark = _collect_card_details(state, child_ids, scope)

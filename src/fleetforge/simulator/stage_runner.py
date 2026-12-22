@@ -67,16 +67,8 @@ from fleetforge.simulator.dock_ops import (
 )
 from fleetforge.simulator.errors import SimulatorError
 from fleetforge.simulator.stage_verbs import (
-    run_apply,
-    run_cancel,
-    run_carry_out_rollback,
-    run_confirm_timeout,
-    run_deferred_rollback,
     run_on_boot,
-    run_reboot_command,
     run_release_if_safe,
-    run_rollback,
-    run_rollback_command,
     run_verb,
 )
 from fleetforge.simulator.telemetry import TelemetryBuffer
@@ -220,21 +212,18 @@ class StageRunner:
         return self.pending is None or self.reboot.is_set()
 
     @property
-    def _safe_window_path(self) -> str | None:
-        if self.safe_window.startswith(SAFE_WINDOW_FILE_PREFIX):
-            return self.safe_window[len(SAFE_WINDOW_FILE_PREFIX) :] or None
-        return None
-
-    @property
     def window_can_open(self) -> bool:
-        return self._safe_window_path is not None
+        return self.safe_window.startswith(SAFE_WINDOW_FILE_PREFIX) and bool(
+            self.safe_window[len(SAFE_WINDOW_FILE_PREFIX) :]
+        )
 
     def _unsafe_now(self) -> bool:
         if self.safe_window == SAFE_WINDOW_HOLD:
             return True
-        path = self._safe_window_path
-        if path is not None:
-            return not Path(path).exists()
+        if self.safe_window.startswith(SAFE_WINDOW_FILE_PREFIX):
+            path = self.safe_window[len(SAFE_WINDOW_FILE_PREFIX) :]
+            if path:
+                return not Path(path).exists()
         return False
 
     def _waits(self, what: str) -> str:
@@ -245,10 +234,6 @@ class StageRunner:
     @property
     def _selftest_registered(self) -> bool:
         return CAPABILITY_SELFTEST in self.identity.capabilities
-
-    @property
-    def _answers_commands(self) -> bool:
-        return any(verb in self.identity.capabilities for verb in VERB_COMMANDS)
 
     def _fails_selftest(self, version: str) -> bool:
         return self.selftest_fail_marker is not None and self.selftest_fail_marker in version
@@ -287,9 +272,9 @@ class StageRunner:
             await self._stage(client, command_id, body, step)
             return
         if isinstance(kind, str) and kind in VERB_COMMANDS and kind in self.identity.capabilities:
-            await self._verb(client, command_id, kind, body, step)
+            await run_verb(self, client, command_id, kind, body, step)
             return
-        if not self._answers_commands:
+        if not any(verb in self.identity.capabilities for verb in VERB_COMMANDS):
             step(f"command  type={kind} is not implemented by this board's agent — ignored")
             return
         await self._ack(
@@ -301,42 +286,6 @@ class StageRunner:
             ACK_NOT_IMPLEMENTED,
             step,
         )
-
-    async def _verb(
-        self,
-        client: aiomqtt.Client,
-        command_id: str,
-        kind: str,
-        body: dict[str, object],
-        step: Step,
-    ) -> None:
-        await run_verb(self, client, command_id, kind, body, step)
-
-    async def _apply(
-        self, client: aiomqtt.Client, command_id: str, cmd_id: str, step: Step
-    ) -> None:
-        await run_apply(self, client, command_id, cmd_id, step)
-
-    async def _cancel(
-        self, client: aiomqtt.Client, command_id: str, cmd_id: str, step: Step
-    ) -> None:
-        await run_cancel(self, client, command_id, cmd_id, step)
-
-    async def _rollback_command(self, client: aiomqtt.Client, command_id: str, step: Step) -> None:
-        await run_rollback_command(self, client, command_id, step)
-
-    async def _carry_out_rollback(
-        self, client: aiomqtt.Client, transaction: str, step: Step
-    ) -> None:
-        await run_carry_out_rollback(self, client, transaction, step)
-
-    async def _deferred_rollback(
-        self, client: aiomqtt.Client, command_id: str, transaction: str, step: Step
-    ) -> bool:
-        return await run_deferred_rollback(self, client, command_id, transaction, step)
-
-    async def _reboot_command(self, client: aiomqtt.Client, command_id: str, step: Step) -> None:
-        await run_reboot_command(self, client, command_id, step)
 
     async def release_if_safe(self, client: aiomqtt.Client, step: Step) -> None:
         await run_release_if_safe(self, client, step)
@@ -410,7 +359,8 @@ class StageRunner:
         await self._status(client, cmd_id, STATE_STAGING, step)
 
         if artifact_type != "app":
-            await self._stage_cargo(
+            await run_stage_cargo(
+                self,
                 client,
                 cmd_id,
                 artifact_type=artifact_type,
@@ -419,6 +369,7 @@ class StageRunner:
                 sig=sig if isinstance(sig, str) else None,
                 version=version if isinstance(version, str) and version else None,
                 step=step,
+                fetch_fn=_resolve_fetch(),
             )
             return
 
@@ -506,31 +457,6 @@ class StageRunner:
 
         await self._release(client, cmd_id, staged_version, step)
 
-    async def _stage_cargo(
-        self,
-        client: aiomqtt.Client,
-        cmd_id: str,
-        *,
-        artifact_type: str,
-        url: str,
-        expected_sha: str,
-        sig: str | None,
-        version: str | None,
-        step: Step,
-    ) -> None:
-        await run_stage_cargo(
-            self,
-            client,
-            cmd_id,
-            artifact_type=artifact_type,
-            url=url,
-            expected_sha=expected_sha,
-            sig=sig,
-            version=version,
-            step=step,
-            fetch_fn=_resolve_fetch(),
-        )
-
     async def _release(
         self,
         client: aiomqtt.Client,
@@ -557,16 +483,6 @@ class StageRunner:
 
     async def on_boot(self, client: aiomqtt.Client, step: Step) -> asyncio.Task[None] | None:
         return await run_on_boot(self, client, step)
-
-    async def _confirm_timeout(
-        self, client: aiomqtt.Client, pending: PendingConfirm, delay_s: float, step: Step
-    ) -> None:
-        await run_confirm_timeout(self, client, pending, delay_s, step)
-
-    async def _rollback(
-        self, client: aiomqtt.Client, pending: PendingConfirm, head: str | None, step: Step
-    ) -> None:
-        await run_rollback(self, client, pending, head, step)
 
     async def _status(
         self,

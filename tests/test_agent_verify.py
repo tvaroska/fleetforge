@@ -595,6 +595,7 @@ typedef int esp_err_t;
 #define OTA_RESOLVED_URL_MAX 128
 #define OTA_READBACK_CHUNK 64
 #define OTA_HTTP_TIMEOUT_MS 1000
+#define OTA_STALL_MS 60000
 #define OTA_HTTP_RX_BUFFER 64
 #define OTA_HTTP_TX_BUFFER 64
 #define OTA_MAX_RETRIES 1
@@ -661,6 +662,7 @@ static mock_http_t g_http_client;
 static esp_partition_t g_slot = {{ 0x200000, 1966080, "ota_1" }};
 
 static bool cancel_requested(void) {{ return false; }}
+static int64_t esp_timer_get_time(void) {{ return 1000000LL; }}
 static void vTaskDelay(uint32_t t) {{ (void)t; }}
 static void report_cancelled(const ff_ota_cmd_t *c) {{ (void)c; }}
 static void fail(const ff_ota_cmd_t *c, const char *d) {{
@@ -1083,3 +1085,320 @@ int run_rpc_test(bool active, bool offline, bool authorize_first, uint8_t cmd, i
     assert saved.value == 0
     assert lib.run_rpc_test(True, True, True, 0x01, ctypes.byref(saved), ctypes.byref(err)) == 0x103
     assert saved.value == 0
+
+
+def test_wifi_nvs_save_deduplicates_and_erases_stale_tail_slots(tmp_path: Path) -> None:
+    """FE-1 & FE-2: host-`gcc` ASan/UBSan executable verifying `ff_net_wifi_save_nvs` and venue-offline Wi-Fi posture."""
+    gcc = shutil.which("gcc")
+    assert gcc is not None, "gcc is required"
+    wifi_raw = (COMPONENT_SRC / "ff_net_wifi.c").read_text(encoding="utf-8")
+    extracted = "\n".join(
+        extract_c_function(wifi_raw, name)
+        for name in (
+            "init_wifi_radio_posture",
+            "on_retry_timeout",
+            "retry_timer_arm",
+            "retry_timer_disarm",
+            "ff_net_wifi_save_nvs",
+            "ff_net_wifi_set_offline_mode",
+        )
+    )
+
+    harness_c = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int esp_err_t;
+typedef int nvs_handle_t;
+typedef void *esp_timer_handle_t;
+typedef void *esp_netif_t;
+#define ESP_OK 0
+#define ESP_ERR_INVALID_ARG 0x102
+#define ESP_ERR_NVS_NOT_FOUND 0x1102
+#define NVS_READWRITE 1
+#define WIFI_PS_MAX_MODEM 2
+#define WIFI_EVENT 1
+#define FF_WIFI_EVENT_RETRY 99
+#define FF_NET_NVS_NAMESPACE "ff_net"
+#define FF_NET_NVS_MAX 4
+#define FF_CFG_MAX_SSID 33
+#define FF_CFG_MAX_PSK 65
+#define ESP_LOGI(tag, fmt, ...) ((void)(tag))
+#define ESP_LOGW(tag, fmt, ...) ((void)(tag))
+#define ESP_ERROR_CHECK(x) assert((x) == ESP_OK)
+
+typedef enum {{ RETRY_NONE = 0, RETRY_CONNECT_SINGLE, RETRY_BEGIN_CYCLE, RETRY_NEXT_CANDIDATE }} retry_action_t;
+typedef struct {{ char ssid[FF_CFG_MAX_SSID]; char psk[FF_CFG_MAX_PSK]; }} ff_cfg_net_t;
+
+static const char *TAG = "ff-wifi";
+static ff_cfg_net_t s_nets[4];
+static esp_netif_t s_netif = (void *)1;
+static esp_timer_handle_t s_retry_timer = (void *)1;
+static volatile retry_action_t s_retry_action = RETRY_NONE;
+static volatile bool s_have_ip = false;
+static volatile int s_joined = -1;
+static bool s_scanning = false;
+static volatile bool s_venue_offline = false;
+static bool s_wifi_started = false;
+static int8_t s_default_qdbm = 0;
+
+static int g_timer_starts = 0;
+static int g_event_posts = 0;
+static int g_wifi_starts = 0;
+static int g_wifi_stops = 0;
+static int g_ps_calls = 0;
+static int g_get_tx_calls = 0;
+static int g_improv_stops = 0;
+
+static void dhcp_watchdog_disarm(void) {{}}
+static void improv_ble_window_stop(void) {{ g_improv_stops++; }}
+static esp_err_t esp_timer_stop(esp_timer_handle_t h) {{ (void)h; return ESP_OK; }}
+static esp_err_t esp_timer_start_once(esp_timer_handle_t h, uint64_t us) {{ (void)h; (void)us; g_timer_starts++; return ESP_OK; }}
+static esp_err_t esp_event_post(int b, int32_t id, const void *d, size_t l, uint32_t t) {{
+    (void)b; (void)id; (void)d; (void)l; (void)t; g_event_posts++; return ESP_OK;
+}}
+static esp_err_t esp_wifi_disconnect(void) {{ return ESP_OK; }}
+static esp_err_t esp_wifi_stop(void) {{ g_wifi_stops++; return ESP_OK; }}
+static esp_err_t esp_wifi_start(void) {{ g_wifi_starts++; return ESP_OK; }}
+static esp_err_t esp_wifi_get_max_tx_power(int8_t *out) {{ g_get_tx_calls++; *out = 72; return ESP_OK; }}
+static esp_err_t esp_wifi_set_ps(int ps) {{ assert(ps == WIFI_PS_MAX_MODEM); g_ps_calls++; return ESP_OK; }}
+
+typedef struct {{ char key[20]; char val[80]; bool present; }} kv_t;
+static kv_t g_kv[16];
+
+static esp_err_t nvs_open(const char *ns, int mode, nvs_handle_t *h) {{ (void)ns; (void)mode; *h = 1; return ESP_OK; }}
+static void nvs_close(nvs_handle_t h) {{ (void)h; }}
+static esp_err_t nvs_commit(nvs_handle_t h) {{ (void)h; return ESP_OK; }}
+static esp_err_t nvs_get_str(nvs_handle_t h, const char *k, char *out, size_t *len) {{
+    (void)h;
+    for (int i = 0; i < 16; i++) {{
+        if (g_kv[i].present && strcmp(g_kv[i].key, k) == 0) {{
+            strlcpy(out, g_kv[i].val, *len);
+            return ESP_OK;
+        }}
+    }}
+    return ESP_ERR_NVS_NOT_FOUND;
+}}
+static esp_err_t nvs_set_str(nvs_handle_t h, const char *k, const char *v) {{
+    (void)h;
+    int empty = -1;
+    for (int i = 0; i < 16; i++) {{
+        if (g_kv[i].present && strcmp(g_kv[i].key, k) == 0) {{
+            strlcpy(g_kv[i].val, v, sizeof(g_kv[i].val));
+            return ESP_OK;
+        }}
+        if (!g_kv[i].present && empty < 0) empty = i;
+    }}
+    if (empty >= 0) {{
+        g_kv[empty].present = true;
+        strlcpy(g_kv[empty].key, k, sizeof(g_kv[empty].key));
+        strlcpy(g_kv[empty].val, v, sizeof(g_kv[empty].val));
+    }}
+    return ESP_OK;
+}}
+static esp_err_t nvs_erase_key(nvs_handle_t h, const char *k) {{
+    (void)h;
+    for (int i = 0; i < 16; i++) {{
+        if (g_kv[i].present && strcmp(g_kv[i].key, k) == 0) g_kv[i].present = false;
+    }}
+    return ESP_OK;
+}}
+
+{extracted}
+
+static void assert_slot(int idx, const char *exp_ssid, const char *exp_psk) {{
+    char ks[20], kp[20], sb[64] = {{0}}, pb[80] = {{0}};
+    snprintf(ks, sizeof(ks), "ssid_%d", idx);
+    snprintf(kp, sizeof(kp), "psk_%d", idx);
+    size_t sl = sizeof(sb), pl = sizeof(pb);
+    if (exp_ssid == NULL) {{
+        assert(nvs_get_str(1, ks, sb, &sl) == ESP_ERR_NVS_NOT_FOUND);
+        return;
+    }}
+    assert(nvs_get_str(1, ks, sb, &sl) == ESP_OK);
+    assert(nvs_get_str(1, kp, pb, &pl) == ESP_OK);
+    assert(strcmp(sb, exp_ssid) == 0 && strcmp(pb, exp_psk) == 0);
+}}
+
+int main(void) {{
+    /* FE-2: NVS save deduplicates and erases stale tail keys. */
+    assert(ff_net_wifi_save_nvs("netA", "pwA1") == ESP_OK);
+    assert(ff_net_wifi_save_nvs("netB", "pwB1") == ESP_OK);
+    assert_slot(0, "netB", "pwB1");
+    assert_slot(1, "netA", "pwA1");
+    assert_slot(2, NULL, NULL);
+
+    assert(ff_net_wifi_save_nvs("netA", "pwA2") == ESP_OK);
+    assert_slot(0, "netA", "pwA2");
+    assert_slot(1, "netB", "pwB1");
+    assert_slot(2, NULL, NULL);
+
+    assert(ff_net_wifi_save_nvs("netC", "pwC") == ESP_OK);
+    assert(ff_net_wifi_save_nvs("netD", "pwD") == ESP_OK);
+    assert(ff_net_wifi_save_nvs("netE", "pwE") == ESP_OK);
+    assert_slot(0, "netE", "pwE");
+    assert_slot(1, "netD", "pwD");
+    assert_slot(2, "netC", "pwC");
+    assert_slot(3, "netA", "pwA2");
+
+    /* FE-1: venue offline blocks retry arming/timeouts, clears s_scanning, and re-enables TX/modem-sleep on exit. */
+    s_scanning = true;
+    s_wifi_started = true;
+    assert(ff_net_wifi_set_offline_mode(true) == ESP_OK);
+    assert(!s_scanning && !s_wifi_started && g_wifi_stops == 1 && g_improv_stops == 1);
+    retry_timer_arm(RETRY_CONNECT_SINGLE, 1000);
+    s_retry_action = RETRY_CONNECT_SINGLE;
+    on_retry_timeout(NULL);
+    assert(g_timer_starts == 0 && g_event_posts == 0);
+
+    assert(ff_net_wifi_set_offline_mode(false) == ESP_OK);
+    assert(s_wifi_started && g_wifi_starts == 1 && g_get_tx_calls == 1 && g_ps_calls == 1 && s_default_qdbm == 72);
+    puts("WIFI_ASAN_PASS");
+    return 0;
+}}
+"""
+    bin_path = tmp_path / "test_wifi_asan"
+    comp = subprocess.run(  # noqa: S603
+        [
+            gcc,
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wframe-larger-than=1024",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            "-x",
+            "c",
+            "-",
+            "-o",
+            str(bin_path),
+        ],
+        input=harness_c.encode("utf-8"),
+        capture_output=True,
+    )
+    assert comp.returncode == 0, comp.stderr.decode("utf-8", errors="replace")
+    run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)  # noqa: S603
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "WIFI_ASAN_PASS" in run.stdout
+
+
+def test_firmware_m2_static_and_runtime_guards(tmp_path: Path) -> None:
+    """FE-1, FE-3, FE-8, FE-9: venue-offline event guards, ASan/UBSan telemetry drain, e-ink selftest order, dock guard, sec resync."""
+    wifi_code = _code(COMPONENT_SRC / "ff_net_wifi.c")
+    assert "init_wifi_radio_posture()" in _function_body(wifi_code, "ff_net_wifi_start")
+    assert "init_wifi_radio_posture()" in _function_body(wifi_code, "ff_net_wifi_set_offline_mode")
+    assert "s_venue_offline" in _function_body(wifi_code, "retry_timer_arm")
+    assert "s_venue_offline" in _function_body(wifi_code, "on_retry_timeout")
+    assert "s_venue_offline" in _function_body(wifi_code, "on_disconnected_multi")
+    assert _function_body(wifi_code, "on_wifi_event").count("s_venue_offline") >= 5
+    assert "s_scanning = false;" in _function_body(wifi_code, "ff_net_wifi_set_offline_mode")
+
+    telem_code = _code(COMPONENT_SRC / "ff_telemetry.c")
+    drain_body = _function_body(telem_code, "ff_telemetry_drain_json")
+    assert "s_payload" not in drain_body
+    assert "build_payload(buf, cap," in drain_body
+
+    ota_code = _code(COMPONENT_SRC / "ff_ota.c")
+    assert "!dock_staging" in _function_body(ota_code, "ff_ota_txn_phase")
+    assert "!s_dock_staging" in _function_body(ota_code, "ff_ota_cancel")
+
+    sec_code = _code(COMPONENT_SRC / "ff_sec.c")
+    sync_body = _function_body(sec_code, "run_secrets_sync")
+    assert "s_local_rev < s_target_rev && s_failed_rev < s_target_rev" in sync_body
+    assert "xTaskNotifyGive(s_sec_task)" in sync_body
+
+    eink_main = _code(COMPONENT_SRC.parent / "examples" / "eink_lvgl" / "main" / "main.c")
+    main_body = _function_body(eink_main, "app_main")
+    assert main_body.index("render_and_show(&stage)") < main_body.index("ff_selftest_report(")
+
+    # Host-gcc ASan/UBSan executable for `ff_telemetry_drain_json` direct-buffer formatting + undersized `-1` guard.
+    gcc = shutil.which("gcc")
+    assert gcc is not None
+    telem_raw = (COMPONENT_SRC / "ff_telemetry.c").read_text(encoding="utf-8")
+    extracted = "\n".join(
+        extract_c_function(telem_raw, name)
+        for name in (
+            "valid_name_len",
+            "ff_telemetry",
+            "format_value",
+            "build_payload",
+            "ff_telemetry_drain_json",
+        )
+    )
+    harness_c = f"""
+#include <assert.h>
+#include <inttypes.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int esp_err_t;
+typedef int portMUX_TYPE;
+#define ESP_OK 0
+#define ESP_ERR_INVALID_ARG 0x102
+#define portENTER_CRITICAL(l) ((void)(l))
+#define portEXIT_CRITICAL(l) ((void)(l))
+#define FF_TELEMETRY_CAPACITY 64
+#define FF_TELEMETRY_NAME_MAX 31
+#define FF_TELEMETRY_PAYLOAD_MAX 900
+
+typedef struct {{ uint32_t seq; int64_t t_us; double value; char name[FF_TELEMETRY_NAME_MAX + 1]; }} sample_t;
+static sample_t s_ring[FF_TELEMETRY_CAPACITY];
+static uint32_t s_head;
+static uint32_t s_unsent;
+static uint32_t s_dropped;
+static portMUX_TYPE s_lock;
+static int64_t esp_timer_get_time(void) {{ return 5000000LL; }}
+
+{extracted}
+
+int main(void) {{
+    s_head = s_unsent = s_dropped = 0;
+    assert(ff_telemetry("temp_c", 21.5) == ESP_OK);
+    char tiny[36];
+    assert(ff_telemetry_drain_json(tiny, sizeof(tiny)) == -1);
+    assert(s_unsent == 0);
+    char out[256];
+    assert(ff_telemetry_drain_json(out, sizeof(out)) == 1);
+    assert(strstr(out, "\\"name\\":\\"temp_c\\",\\"value\\":21.5") != NULL);
+    assert(ff_telemetry_drain_json(out, sizeof(out)) == 0);
+    puts("TELEM_ASAN_PASS");
+    return 0;
+}}
+"""
+    bin_path = tmp_path / "test_tel_drain_asan"
+    comp = subprocess.run(  # noqa: S603
+        [
+            gcc,
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wframe-larger-than=1024",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            "-x",
+            "c",
+            "-",
+            "-o",
+            str(bin_path),
+            "-lm",
+        ],
+        input=harness_c.encode("utf-8"),
+        capture_output=True,
+    )
+    assert comp.returncode == 0, comp.stderr.decode("utf-8", errors="replace")
+    run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)  # noqa: S603
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "TELEM_ASAN_PASS" in run.stdout

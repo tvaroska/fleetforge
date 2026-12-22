@@ -417,3 +417,43 @@ def test_translate_a2ui_blocks_diamond_dag_dos_unicode_index_and_button_child_te
     assert len(edge_doc.blocks) == 1
     assert edge_doc.blocks[0].label == "Sync Now"
     assert edge_doc.blocks[0].verbs == ("refresh",)
+
+
+@pytest.mark.unit
+def test_translate_a2ui_rejects_excessive_json_and_component_nesting_without_recursion_error() -> (
+    None
+):
+    """FC-4: deeply nested JSON, v0.8 valueMap, and component trees raise SurfaceValidationError."""
+    deep_json = ("[" * 10000) + ("]" * 10000)
+    with pytest.raises(SurfaceValidationError, match="nesting"):
+        translate_a2ui_to_surface(deep_json)
+
+    nested_entry: dict[str, Any] = {"key": "leaf", "valueString": "v"}
+    for idx in range(40):
+        nested_entry = {"key": f"k{idx}", "valueMap": [nested_entry]}
+    with pytest.raises(SurfaceValidationError, match="nesting depth"):
+        translate_a2ui_to_surface(
+            [
+                {"beginRendering": {"surfaceId": "s", "root": "r"}},
+                {"dataModelUpdate": {"surfaceId": "s", "path": "/", "contents": [nested_entry]}},
+                {
+                    "surfaceUpdate": {
+                        "surfaceId": "s",
+                        "components": [
+                            {"id": "r", "component": {"Text": {"text": {"literalString": "hi"}}}}
+                        ],
+                    }
+                },
+            ]
+        )
+
+    chain = [
+        {"id": f"n{i}", "component": "Column", "children": [f"n{i + 1}"]} for i in range(70)
+    ] + [{"id": "n70", "component": "Text", "text": "Leaf"}]
+    with pytest.raises(SurfaceValidationError, match="nesting depth"):
+        translate_a2ui_to_surface(
+            [
+                {"createSurface": {"surfaceId": "s", "root": "n0", "title": "Deep"}},
+                {"updateComponents": {"surfaceId": "s", "components": chain}},
+            ]
+        )

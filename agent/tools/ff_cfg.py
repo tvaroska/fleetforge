@@ -101,6 +101,10 @@ KNOWN_KEYS = (
 MAX_NETWORKS = 4
 MAX_SSID_BYTES = 32
 MAX_PSK_BYTES = 64
+MAX_URI_BYTES = 159
+MAX_TOKEN_BYTES = 127
+MAX_NTP_BYTES = 63
+MAX_HB_S = 86400
 
 # The two the firmware cannot invent a default for: it has nowhere to enroll and nowhere
 # to connect. `ff_cfg.c` refuses to boot without them rather than falling back.
@@ -149,18 +153,11 @@ def encode(fields: dict[str, Any]) -> bytes:
     return blob + bytes([FILL]) * (PARTITION_SIZE - len(blob))
 
 
-def decode(blob: bytes) -> dict[str, Any]:
-    """Parse a blob back into its fields, or raise `ConfigError` naming what was wrong.
-
-    Every rejection here has a matching branch in `agent/components/fleetforge/src/ff_cfg.c`, and both say the
-    same thing for the same reason: a board with an unreadable config must idle loudly, not
-    connect approximately.
-    """
+def _unpack_header(blob: bytes) -> tuple[int, int]:
     if len(blob) < HEADER_SIZE:
         raise ConfigError(
             f"ff_cfg blob is {len(blob)} bytes, shorter than its {HEADER_SIZE}-byte header"
         )
-
     magic, version, reserved, payload_len, crc = HEADER_STRUCT.unpack(blob[:HEADER_SIZE])
     if magic != MAGIC:
         if magic == bytes([FILL]) * 4:
@@ -180,7 +177,17 @@ def decode(blob: bytes) -> dict[str, Any]:
             f"ff_cfg claims a {payload_len}-byte payload but the blob holds "
             f"{len(blob) - HEADER_SIZE} bytes after the header — a short write"
         )
+    return payload_len, crc
 
+
+def decode(blob: bytes) -> dict[str, Any]:
+    """Parse a blob back into its fields, or raise `ConfigError` naming what was wrong.
+
+    Every rejection here has a matching branch in `agent/components/fleetforge/src/ff_cfg.c`, and both say the
+    same thing for the same reason: a board with an unreadable config must idle loudly, not
+    connect approximately.
+    """
+    payload_len, crc = _unpack_header(blob)
     payload = blob[HEADER_SIZE : HEADER_SIZE + payload_len]
     actual = zlib.crc32(payload)
     if actual != crc:
@@ -188,7 +195,6 @@ def decode(blob: bytes) -> dict[str, Any]:
             f"ff_cfg crc32 mismatch (header 0x{crc:08x}, payload 0x{actual:08x}): "
             "the blob was written partially or corrupted in flash"
         )
-
     try:
         fields = json.loads(payload)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -225,6 +231,20 @@ def describe(fields: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+def _nets_from_args(raw_nets: list[list[str]]) -> list[dict[str, str]]:
+    nets: list[dict[str, str]] = []
+    for index, values in enumerate(raw_nets):
+        if len(values) > 2:
+            raise ConfigError(
+                f"--net number {index + 1} takes SSID [PSK], not {len(values)} values"
+            )
+        entry = {"ssid": values[0]}
+        if len(values) == 2 and values[1]:
+            entry["psk"] = values[1]
+        nets.append(entry)
+    return nets
+
+
 def fields_from_args(args: argparse.Namespace) -> dict[str, Any]:
     """The CLI flags that were actually given, as blob fields.
 
@@ -233,45 +253,45 @@ def fields_from_args(args: argparse.Namespace) -> dict[str, Any]:
     into every board flashed today.
     """
     fields: dict[str, Any] = {"api_base": args.api_base.rstrip("/"), "mqtt_uri": args.mqtt_uri}
-    if args.token:
-        fields["token"] = args.token
-    if args.ssid:
-        fields["ssid"] = args.ssid
-    if args.psk:
-        fields["psk"] = args.psk
-    if args.link:
-        fields["link"] = args.link
+    for attr in ("token", "ssid", "psk", "link", "power"):
+        value = getattr(args, attr)
+        if value:
+            fields[attr] = value
     if args.no_ntp:
-        # An explicit empty string, not an absent key: the firmware's default is a
-        # pool server, and "no NTP" has to be sayable to prove the TLS-needs-a-clock
-        # rule (R0-fw-1 AC5). It cannot be said as `--ntp ''` through `just`, which
-        # drops empty arguments when it splices *args into the recipe.
         fields["ntp"] = ""
     elif args.ntp is not None:
         fields["ntp"] = args.ntp
     if args.hb is not None:
         fields["hb_s"] = args.hb
-    if args.power:
-        fields["power"] = args.power
     if args.wake is not None:
         fields["wake_s"] = args.wake
     if args.net:
-        nets = []
-        for index, values in enumerate(args.net):
-            if len(values) > 2:
-                raise ConfigError(
-                    f"--net number {index + 1} takes SSID [PSK], not {len(values)} values"
-                )
-            entry = {"ssid": values[0]}
-            if len(values) == 2 and values[1]:
-                entry["psk"] = values[1]
-            nets.append(entry)
-        fields["nets"] = nets
+        fields["nets"] = _nets_from_args(args.net)
     return fields
 
 
 def _utf8_len(value: str) -> int:
     return len(value.encode("utf-8"))
+
+
+def _validate_net_entry(entry: Any, index: int, seen: set[str]) -> None:
+    where = f"nets[{index}]"
+    if not isinstance(entry, dict):
+        raise ConfigError(f"{where} must be an object with an ssid")
+    entry_ssid = entry.get("ssid")
+    if not isinstance(entry_ssid, str) or not entry_ssid:
+        raise ConfigError(f"{where}.ssid must be a non-empty string")
+    if _utf8_len(entry_ssid) > MAX_SSID_BYTES:
+        raise ConfigError(f"{where}.ssid is over {MAX_SSID_BYTES} UTF-8 bytes")
+    entry_psk = entry.get("psk")
+    if entry_psk is not None:
+        if not isinstance(entry_psk, str):
+            raise ConfigError(f"{where}.psk must be a string")
+        if _utf8_len(entry_psk) > MAX_PSK_BYTES:
+            raise ConfigError(f"{where}.psk is over {MAX_PSK_BYTES} UTF-8 bytes")
+    if entry_ssid in seen:
+        raise ConfigError(f"{where}.ssid repeats a network already listed")
+    seen.add(entry_ssid)
 
 
 def _validate_networks(fields: dict[str, Any]) -> None:
@@ -286,9 +306,9 @@ def _validate_networks(fields: dict[str, Any]) -> None:
         raise ConfigError(f"ssid must be a string of at most {MAX_SSID_BYTES} UTF-8 bytes")
     if psk is not None and (not isinstance(psk, str) or _utf8_len(psk) > MAX_PSK_BYTES):
         raise ConfigError(f"psk must be a string of at most {MAX_PSK_BYTES} UTF-8 bytes")
-    if "nets" not in fields or fields["nets"] is None:
+    nets = fields.get("nets")
+    if nets is None:
         return
-    nets = fields["nets"]
     if not isinstance(nets, list):
         raise ConfigError("nets must be a list of {ssid, psk} objects")
     if not ssid:
@@ -303,23 +323,51 @@ def _validate_networks(fields: dict[str, Any]) -> None:
         )
     seen = {ssid}
     for index, entry in enumerate(nets):
-        where = f"nets[{index}]"
-        if not isinstance(entry, dict):
-            raise ConfigError(f"{where} must be an object with an ssid")
-        entry_ssid = entry.get("ssid")
-        if not isinstance(entry_ssid, str) or not entry_ssid:
-            raise ConfigError(f"{where}.ssid must be a non-empty string")
-        if _utf8_len(entry_ssid) > MAX_SSID_BYTES:
-            raise ConfigError(f"{where}.ssid is over {MAX_SSID_BYTES} UTF-8 bytes")
-        entry_psk = entry.get("psk")
-        if entry_psk is not None:
-            if not isinstance(entry_psk, str):
-                raise ConfigError(f"{where}.psk must be a string")
-            if _utf8_len(entry_psk) > MAX_PSK_BYTES:
-                raise ConfigError(f"{where}.psk is over {MAX_PSK_BYTES} UTF-8 bytes")
-        if entry_ssid in seen:
-            raise ConfigError(f"{where}.ssid repeats a network already listed")
-        seen.add(entry_ssid)
+        _validate_net_entry(entry, index, seen)
+
+
+def _validate_string_caps(fields: dict[str, Any]) -> None:
+    for key, limit in (
+        ("api_base", MAX_URI_BYTES),
+        ("mqtt_uri", MAX_URI_BYTES),
+        ("token", MAX_TOKEN_BYTES),
+        ("ntp", MAX_NTP_BYTES),
+    ):
+        value = fields.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or _utf8_len(value) > limit:
+            raise ConfigError(f"{key} must be a string of at most {limit} UTF-8 bytes")
+
+
+def _validate_timing(fields: dict[str, Any]) -> None:
+    power = fields.get("power", "always_on")
+    if power not in POWER_CLASSES:
+        raise ConfigError(f"power must be one of {list(POWER_CLASSES)}, not {power!r}")
+    if power == "sleepy":
+        wake_s = fields.get("wake_s")
+        if isinstance(wake_s, bool) or not isinstance(wake_s, int) or wake_s <= 0:
+            raise ConfigError(
+                "power=sleepy needs a positive --wake, or POST /v1/enroll refuses the identity "
+                "(422) and presence has no 2.5x window to compute from"
+            )
+    hb_s = fields.get("hb_s")
+    if hb_s is not None and (
+        isinstance(hb_s, bool) or not isinstance(hb_s, int) or not 1 <= hb_s <= MAX_HB_S
+    ):
+        raise ConfigError(f"--hb must be an integer in 1..{MAX_HB_S}")
+
+
+def _validate_endpoints(fields: dict[str, Any]) -> None:
+    for scheme, key in (("http", "api_base"), ("mqtt", "mqtt_uri")):
+        value = fields.get(key)
+        if not isinstance(value, str) or (
+            not value.startswith(f"{scheme}://") and not value.startswith(f"{scheme}s://")
+        ):
+            raise ConfigError(
+                f"{key} must start with {scheme}:// or {scheme}s:// — the scheme is what selects "
+                f"TLS on the device (got {value!r})"
+            )
 
 
 def validate(fields: dict[str, Any]) -> None:
@@ -336,26 +384,10 @@ def validate(fields: dict[str, Any]) -> None:
         raise ConfigError(
             "link=wifi needs --ssid (and normally --psk): the board cannot join a network without one"
         )
-    power = fields.get("power", "always_on")
-    if power not in POWER_CLASSES:
-        raise ConfigError(f"power must be one of {list(POWER_CLASSES)}, not {power!r}")
-    if power == "sleepy" and not int(fields.get("wake_s") or 0) > 0:
-        raise ConfigError(
-            "power=sleepy needs a positive --wake, or POST /v1/enroll refuses the identity "
-            "(422) and presence has no 2.5x window to compute from"
-        )
-    if int(fields.get("hb_s") or 1) <= 0:
-        raise ConfigError("--hb must be positive")
-    # Whatever the link: on ethernet the board parses the list and ignores it, which is
-    # exactly how the QEMU run proves the parser.
+    _validate_timing(fields)
+    _validate_string_caps(fields)
     _validate_networks(fields)
-    for scheme, key in (("http", "api_base"), ("mqtt", "mqtt_uri")):
-        value = str(fields[key])
-        if not value.startswith(f"{scheme}://") and not value.startswith(f"{scheme}s://"):
-            raise ConfigError(
-                f"{key} must start with {scheme}:// or {scheme}s:// — the scheme is what selects "
-                f"TLS on the device (got {value!r})"
-            )
+    _validate_endpoints(fields)
 
 
 def main(argv: list[str] | None = None) -> int:

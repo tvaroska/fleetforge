@@ -791,10 +791,11 @@ describe('DeviceInspector (P1-1, P1-2, P1-3, P2-1)', () => {
     fireEvent.click(screen.getByTestId('compare-bulk-rollback'))
     expect(screen.getByTestId('compare-bulk-confirm')).toBeInTheDocument()
 
-    // Mode D: Bulk / Config
+    // Mode D: Bulk / Config (RMA workflow only; cohort policy lives under Builds tab)
     fireEvent.click(screen.getByTestId('inspector-mode-bulk'))
-    expect(screen.getByTestId('bulk-hold-staged')).toBeChecked()
-    expect(screen.getByTestId('bulk-leapfrog')).toBeChecked()
+    expect(screen.queryByTestId('bulk-hold-staged')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('bulk-leapfrog')).not.toBeInTheDocument()
+    expect(screen.getByTestId('bulk-cohort-controls')).toHaveTextContent('2. BUILDS')
     fireEvent.click(screen.getByTestId('rma-step1-btn'))
     expect(screen.getByTestId('rma-step2-confirm')).toBeInTheDocument()
   })

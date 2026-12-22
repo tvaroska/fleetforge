@@ -361,73 +361,139 @@ def format_gib(b: int) -> str:
     return f"{b / (1024**3):.1f}G"
 
 
+def _fail_verdict_reason(
+    containers: list[ContainerInfo],
+    host_samples: list[HostSample],
+    mem_avail_floor_mib: float,
+) -> str | None:
+    oom_kills = [
+        c.name for c in containers if c.oom_killed or any(s.events_oom_kill > 0 for s in c.samples)
+    ]
+    if oom_kills:
+        return f"OOM kill: {', '.join(oom_kills)}"
+    if len(host_samples) >= 2:
+        pswpin_delta = host_samples[-1].pswpin - host_samples[0].pswpin
+        if pswpin_delta > FAIL_PSWPIN_PAGES:
+            duration = host_samples[-1].timestamp - host_samples[0].timestamp
+            return f"pswpin delta {pswpin_delta} pages over {duration:.0f}s"
+    if mem_avail_floor_mib < FAIL_MEM_AVAILABLE_MIB:
+        return f"MemAvailable floor {mem_avail_floor_mib:.0f} MiB"
+    return None
+
+
+def _tight_verdict_reasons(
+    containers: list[ContainerInfo],
+    host_info: dict[str, Any],
+    mem_avail_floor_mib: float,
+) -> list[str]:
+    reasons: list[str] = []
+    for c in containers:
+        if c.limit and c.samples:
+            peak_pct = (max(s.peak for s in c.samples) / c.limit) * 100
+            if peak_pct >= TIGHT_PEAK_PCT:
+                reasons.append(f"{c.name} peak {peak_pct:.0f}% of limit")
+    containers_with_max = [c.name for c in containers if any(s.events_max > 0 for s in c.samples)]
+    if containers_with_max:
+        reasons.append(f"memory.events max > 0: {', '.join(containers_with_max)}")
+    if mem_avail_floor_mib < TIGHT_MEM_AVAILABLE_MIB:
+        reasons.append(f"MemAvailable floor {mem_avail_floor_mib:.0f} MiB")
+    total_limits = sum(c.limit for c in containers if c.limit)
+    mem_total = host_info["mem_total"]
+    if total_limits > mem_total:
+        pct = (total_limits / mem_total) * 100
+        reasons.append(f"declared limits {pct:.0f}% of MemTotal")
+    return reasons
+
+
 def compute_verdict(
     containers: list[ContainerInfo],
     host_info: dict[str, Any],
     host_samples: list[HostSample],
 ) -> tuple[str, list[str]]:
     """Compute verdict: FAIL, TIGHT, or OK, with reasons."""
-    reasons = []
+    mem_avail_floor_mib = bytes_to_mib(min(s.mem_available for s in host_samples))
+    fail_reason = _fail_verdict_reason(containers, host_samples, mem_avail_floor_mib)
+    if fail_reason is not None:
+        return "FAIL", [fail_reason]
+    tight_reasons = _tight_verdict_reasons(containers, host_info, mem_avail_floor_mib)
+    return ("TIGHT", tight_reasons) if tight_reasons else ("OK", [])
 
-    # Check for OOM kills
-    oom_kills = [
-        c.name for c in containers if c.oom_killed or any(s.events_oom_kill > 0 for s in c.samples)
-    ]
-    if oom_kills:
-        reasons.append(f"OOM kill: {', '.join(oom_kills)}")
-        return "FAIL", reasons
 
-    # Check pswpin delta (thrashing)
-    if len(host_samples) >= 2:
-        pswpin_delta = host_samples[-1].pswpin - host_samples[0].pswpin
-        if pswpin_delta > FAIL_PSWPIN_PAGES:
-            duration = host_samples[-1].timestamp - host_samples[0].timestamp
-            reasons.append(f"pswpin delta {pswpin_delta} pages over {duration:.0f}s")
-            return "FAIL", reasons
+def _print_host_summary(
+    host_info: dict[str, Any],
+    host_samples: list[HostSample],
+    containers: list[ContainerInfo],
+    label: str | None,
+) -> None:
+    hostname = host_info["hostname"]
+    kernel = host_info["kernel"].split("-")[0]
+    nproc = host_info["nproc"]
+    header_parts = [f"host  {hostname}"]
+    if host_info["gce_machine_type"]:
+        header_parts.append(f"({host_info['gce_machine_type']}, {nproc} vCPU)")
+    header_parts.append(f"kernel {kernel}")
+    if label:
+        header_parts.append(f"— {label}")
+    print(f"== {' '.join(header_parts)} ==")
 
-    # Check MemAvailable floor
-    mem_avail_floor = min(s.mem_available for s in host_samples)
-    mem_avail_floor_mib = bytes_to_mib(mem_avail_floor)
-    if mem_avail_floor_mib < FAIL_MEM_AVAILABLE_MIB:
-        reasons.append(f"MemAvailable floor {mem_avail_floor_mib:.0f} MiB")
-        return "FAIL", reasons
+    mem_total_mib = bytes_to_mib(host_info["mem_total"])
+    if len(host_samples) > 1:
+        mem_avail_floor_mib = bytes_to_mib(min(s.mem_available for s in host_samples))
+        print(
+            f"mem      {mem_total_mib:.0f} MiB total · available floor {mem_avail_floor_mib:.0f} MiB (min over {len(host_samples)} samples)"
+        )
+    else:
+        print(
+            f"mem      {mem_total_mib:.0f} MiB total · {bytes_to_mib(host_samples[0].mem_available):.0f} MiB available"
+        )
 
-    # TIGHT conditions
-    tight = False
+    swap_total_mib = bytes_to_mib(host_info["swap_total"])
+    swap_used_mib = bytes_to_mib(host_info["swap_total"] - host_samples[-1].swap_free)
+    total_container_swap_mib = bytes_to_mib(
+        sum(c.samples[-1].swap_current for c in containers if c.samples)
+    )
+    print(
+        f"swap     {swap_total_mib:.0f} MiB total · {swap_used_mib:.0f} MiB used · swap.current across containers {total_container_swap_mib:.0f} MiB"
+    )
+    if len(host_samples) > 1:
+        first, last = host_samples[0], host_samples[-1]
+        print(
+            f"paging   pswpin +{last.pswpin - first.pswpin}  pswpout +{last.pswpout - first.pswpout}  pgmajfault +{last.pgmajfault - first.pgmajfault}   (delta over {last.timestamp - first.timestamp:.0f} s)"
+        )
+    disk_total_g = bytes_to_mib(host_info["disk_total"]) / 1024
+    disk_free_g = bytes_to_mib(host_info["disk_free"]) / 1024
+    disk_used_pct = (
+        (host_info["disk_total"] - host_info["disk_free"]) / host_info["disk_total"]
+    ) * 100
+    print(
+        f"disk     /  {disk_total_g:.1f} G · {disk_free_g:.1f} G free ({disk_used_pct:.0f}% used)"
+    )
+    load = host_samples[-1]
+    print(f"load     {load.load_1:.2f} {load.load_5:.2f} {load.load_15:.2f}")
+    print()
 
-    # Check peak% >= 85%
+
+def _print_containers_table(containers: list[ContainerInfo]) -> None:
+    print(f"== containers ({len(containers)}) ==")
+    print(
+        f"{'NAME':<25} {'CUR':>8} {'PEAK':>8} {'ANON':>8} {'SWAP':>8} {'LIMIT':>7} {'PEAK%':>6} {'EVT(max/oom)':>13}"
+    )
     for c in containers:
-        if not c.limit or not c.samples:
+        if not c.samples:
+            print(f"{c.name:<25} cgroup: unavailable")
             continue
+        sample = c.samples[-1]
         peak = max(s.peak for s in c.samples)
-        peak_pct = (peak / c.limit) * 100
-        if peak_pct >= TIGHT_PEAK_PCT:
-            reasons.append(f"{c.name} peak {peak_pct:.0f}% of limit")
-            tight = True
-
-    # Check memory.events max
-    containers_with_max = [c.name for c in containers if any(s.events_max > 0 for s in c.samples)]
-    if containers_with_max:
-        reasons.append(f"memory.events max > 0: {', '.join(containers_with_max)}")
-        tight = True
-
-    # Check MemAvailable floor < 512 MiB
-    if mem_avail_floor_mib < TIGHT_MEM_AVAILABLE_MIB:
-        reasons.append(f"MemAvailable floor {mem_avail_floor_mib:.0f} MiB")
-        tight = True
-
-    # Check declared overcommit
-    total_limits = sum(c.limit for c in containers if c.limit)
-    mem_total = host_info["mem_total"]
-    if total_limits > mem_total:
-        pct = (total_limits / mem_total) * 100
-        reasons.append(f"declared limits {pct:.0f}% of MemTotal")
-        tight = True
-
-    if tight:
-        return "TIGHT", reasons
-
-    return "OK", []
+        limit_str = format_mib(c.limit) if c.limit else "max"
+        peak_pct_str = f"{(peak / c.limit) * 100:5.1f}%" if c.limit else "-"
+        evt_str = (
+            f"{max(s.events_max for s in c.samples)}/{max(s.events_oom_kill for s in c.samples)}"
+        )
+        print(
+            f"{c.name:<25} {format_mib(sample.current):>8} {format_mib(peak):>8} "
+            f"{format_mib(sample.anon):>8} {format_mib(sample.swap_current):>8} "
+            f"{limit_str:>7} {peak_pct_str:>6} {evt_str:>13}"
+        )
 
 
 def print_human_report(
@@ -437,107 +503,8 @@ def print_human_report(
     label: str | None,
 ) -> None:
     """Print human-readable report."""
-    # Host header
-    hostname = host_info["hostname"]
-    kernel = host_info["kernel"].split("-")[0]  # shortened
-    nproc = host_info["nproc"]
-
-    header_parts = [f"host  {hostname}"]
-    if host_info["gce_machine_type"]:
-        header_parts.append(f"({host_info['gce_machine_type']}, {nproc} vCPU)")
-    header_parts.append(f"kernel {kernel}")
-    if label:
-        header_parts.append(f"— {label}")
-
-    print(f"== {' '.join(header_parts)} ==")
-
-    # Memory
-    mem_total_mib = bytes_to_mib(host_info["mem_total"])
-    if len(host_samples) > 1:
-        mem_avail_floor = min(s.mem_available for s in host_samples)
-        mem_avail_floor_mib = bytes_to_mib(mem_avail_floor)
-        print(
-            f"mem      {mem_total_mib:.0f} MiB total · available floor {mem_avail_floor_mib:.0f} MiB (min over {len(host_samples)} samples)"
-        )
-    else:
-        mem_avail = host_samples[0].mem_available
-        mem_avail_mib = bytes_to_mib(mem_avail)
-        print(f"mem      {mem_total_mib:.0f} MiB total · {mem_avail_mib:.0f} MiB available")
-
-    # Swap
-    swap_total_mib = bytes_to_mib(host_info["swap_total"])
-    swap_used = host_info["swap_total"] - host_samples[-1].swap_free
-    swap_used_mib = bytes_to_mib(swap_used)
-
-    # Total swap.current across containers
-    total_container_swap = sum(c.samples[-1].swap_current for c in containers if c.samples)
-    total_container_swap_mib = bytes_to_mib(total_container_swap)
-
-    print(
-        f"swap     {swap_total_mib:.0f} MiB total · {swap_used_mib:.0f} MiB used · swap.current across containers {total_container_swap_mib:.0f} MiB"
-    )
-
-    # Paging deltas
-    if len(host_samples) > 1:
-        first, last = host_samples[0], host_samples[-1]
-        duration = last.timestamp - first.timestamp
-        pswpin_delta = last.pswpin - first.pswpin
-        pswpout_delta = last.pswpout - first.pswpout
-        pgmajfault_delta = last.pgmajfault - first.pgmajfault
-        print(
-            f"paging   pswpin +{pswpin_delta}  pswpout +{pswpout_delta}  pgmajfault +{pgmajfault_delta}   (delta over {duration:.0f} s)"
-        )
-
-    # Disk
-    disk_total_g = bytes_to_mib(host_info["disk_total"]) / 1024
-    disk_free_g = bytes_to_mib(host_info["disk_free"]) / 1024
-    disk_used_pct = (
-        (host_info["disk_total"] - host_info["disk_free"]) / host_info["disk_total"]
-    ) * 100
-    print(
-        f"disk     /  {disk_total_g:.1f} G · {disk_free_g:.1f} G free ({disk_used_pct:.0f}% used)"
-    )
-
-    # Load
-    load = host_samples[-1]
-    print(f"load     {load.load_1:.2f} {load.load_5:.2f} {load.load_15:.2f}")
-    print()
-
-    # Containers table
-    print(f"== containers ({len(containers)}) ==")
-    print(
-        f"{'NAME':<25} {'CUR':>8} {'PEAK':>8} {'ANON':>8} {'SWAP':>8} {'LIMIT':>7} {'PEAK%':>6} {'EVT(max/oom)':>13}"
-    )
-
-    for c in containers:
-        if not c.samples:
-            print(f"{c.name:<25} cgroup: unavailable")
-            continue
-
-        sample = c.samples[-1]
-        # Track max across samples for peak
-        peak = max(s.peak for s in c.samples)
-
-        cur_str = format_mib(sample.current)
-        peak_str = format_mib(peak)
-        anon_str = format_mib(sample.anon)
-        swap_str = format_mib(sample.swap_current)
-
-        if c.limit:
-            limit_str = format_mib(c.limit)
-            peak_pct = (peak / c.limit) * 100
-            peak_pct_str = f"{peak_pct:5.1f}%"
-        else:
-            limit_str = "max"
-            peak_pct_str = "-"
-
-        evt_max = max(s.events_max for s in c.samples)
-        evt_oom = max(s.events_oom_kill for s in c.samples)
-        evt_str = f"{evt_max}/{evt_oom}"
-
-        print(
-            f"{c.name:<25} {cur_str:>8} {peak_str:>8} {anon_str:>8} {swap_str:>8} {limit_str:>7} {peak_pct_str:>6} {evt_str:>13}"
-        )
+    _print_host_summary(host_info, host_samples, containers, label)
+    _print_containers_table(containers)
 
     # Declared limits summary
     total_limits = sum(c.limit for c in containers if c.limit)

@@ -228,7 +228,10 @@ async def update_user(
     cache: CacheDep,
 ) -> UserSummary:
     if not admin.is_superadmin and (
-        admin.user_id is None or body.is_superadmin is not None or body.disabled is not None
+        admin.user_id is None
+        or body.is_superadmin is not None
+        or body.disabled is not None
+        or body.send_password_reset
     ):
         raise FORBIDDEN
 
@@ -247,6 +250,12 @@ async def update_user(
             admin.user_id is None and admin.subject == username
         )
         if not admin.is_superadmin and not is_self:
+            raise FORBIDDEN
+        if (
+            not admin.is_superadmin
+            and "email" in body.model_fields_set
+            and body.email != user.email
+        ):
             raise FORBIDDEN
         if is_self and body.password is not None:
             raise HTTPException(

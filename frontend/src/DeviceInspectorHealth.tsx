@@ -12,7 +12,7 @@ export function renderAsciiSparkline(values: readonly number[]): string {
   if (values.length === 0) {
     return '—'
   }
-  const slice = values.slice(0, 16)
+  const slice = values.slice(-16)
   const min = Math.min(...slice)
   const max = Math.max(...slice)
   if (max === min) {
@@ -75,7 +75,7 @@ export function DeviceInspectorTriagePanel({
           {isSafeMode && (
             <div className="bad emcon-badge" data-testid="inspector-safe-mode-alert">
               <strong>!! SAFE MODE (R5-fw-6):</strong> 3× crash latch detected within 60 s — board
-              halted on fallback partition ({returnedToSlot}).
+              halted on fallback partition{returnedToSlot ? ` (${returnedToSlot})` : ''}.
             </div>
           )}
 

@@ -454,6 +454,7 @@ async def sync_gateway_relay(
                     retained=False,
                     received_at=now,
                     tolerance=settings.presence_tolerance,
+                    settings=settings,
                 )
             for st_item in bundle.statuses:
                 ev = await handle_up_message(
@@ -463,6 +464,7 @@ async def sync_gateway_relay(
                     retained=False,
                     received_at=now,
                     tolerance=settings.presence_tolerance,
+                    settings=settings,
                 )
                 if ev is not None:
                     statuses_recorded += 1
@@ -474,6 +476,7 @@ async def sync_gateway_relay(
                     retained=False,
                     received_at=now,
                     tolerance=settings.presence_tolerance,
+                    settings=settings,
                 )
                 if ev is not None:
                     telemetry_recorded += 1
@@ -485,6 +488,7 @@ async def sync_gateway_relay(
                     retained=False,
                     received_at=now,
                     tolerance=settings.presence_tolerance,
+                    settings=settings,
                 )
                 if ev is not None:
                     logs_recorded += 1

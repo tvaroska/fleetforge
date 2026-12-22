@@ -28,9 +28,9 @@ bool ms_encode_basic_auth(const char *device_id, const char *password,
 
     size_t pw_len = strlen(password);
     size_t raw_len = 12u + 1u + pw_len;
-    if (raw_len > 128u) return false;
+    if (raw_len > 140u) return false;
 
-    uint8_t raw[128];
+    uint8_t raw[144];
     memcpy(raw, device_id, 12u);
     raw[12] = (uint8_t)':';
     memcpy(raw + 13u, password, pw_len);

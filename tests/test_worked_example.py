@@ -81,6 +81,9 @@ IDF_SDKCONFIG_REQUIRED = (
     "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y",
     "CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y",
     "CONFIG_MBEDTLS_HAVE_TIME_DATE=y",
+    "CONFIG_MBEDTLS_DYNAMIC_BUFFER=y",
+    "CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y",
+    "CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT=y",
 )
 # Each an irreversible eFuse burn, or (the last) a version that is not PROJECT_VER.
 IDF_SDKCONFIG_FORBIDDEN_PREFIXES = (
@@ -976,5 +979,5 @@ class TestSafeWindowRun:
         assert quickstart.REBOOTING_FOR_LINE.format(id="%s") in mqtt
 
     def test_only_safe_window_is_a_dev_flag(self) -> None:
-        source = inspect.getsource(quickstart.main)
+        source = inspect.getsource(quickstart._parse_quickstart_args)
         assert "--only-safe-window" in source and "dev only" in source

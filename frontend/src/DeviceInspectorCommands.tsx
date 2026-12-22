@@ -311,13 +311,7 @@ export function DeviceInspectorBulkPanel({
   groups,
   effectiveDevice,
   busy,
-  holdAtStaged,
-  leapfrogParent,
-  targetGroupId,
   confirmingRma,
-  onSetHoldAtStaged,
-  onSetLeapfrogParent,
-  onSetTargetGroupId,
   onSetConfirmingRma,
   onConfirmRmaDecommission,
 }: {
@@ -325,13 +319,7 @@ export function DeviceInspectorBulkPanel({
   groups: DeviceGroupSummary[]
   effectiveDevice: DeviceSummary | null
   busy: boolean
-  holdAtStaged: boolean
-  leapfrogParent: boolean
-  targetGroupId: string
   confirmingRma: boolean
-  onSetHoldAtStaged: (value: boolean) => void
-  onSetLeapfrogParent: (value: boolean) => void
-  onSetTargetGroupId: (value: string) => void
   onSetConfirmingRma: (value: boolean) => void
   onConfirmRmaDecommission: () => void
 }) {
@@ -339,47 +327,11 @@ export function DeviceInspectorBulkPanel({
     <div className="inspector-panel" data-testid="inspector-panel-bulk">
       <div className="inspector-section" data-testid="bulk-cohort-controls">
         <h4>Cohort Rollout Policy ({project})</h4>
-        <p>
-          <label>
-            <input
-              type="checkbox"
-              data-testid="bulk-hold-staged"
-              checked={holdAtStaged}
-              onChange={(e) => onSetHoldAtStaged(e.target.checked)}
-            />{' '}
-            Hold at staged (<code>on_command</code>) — stage in air, apply when grounded
-          </label>
+        <p className="muted">
+          Configure staged cohort rings, soak gates, and deploy policies on the{' '}
+          <strong>2. BUILDS</strong> tab ({groups.length} group{groups.length === 1 ? '' : 's'}{' '}
+          in this project).
         </p>
-        <p>
-          <label>
-            <input
-              type="checkbox"
-              data-testid="bulk-leapfrog"
-              checked={leapfrogParent}
-              onChange={(e) => onSetLeapfrogParent(e.target.checked)}
-            />{' '}
-            Leapfrog (max 1/parent carrier UGV)
-          </label>
-        </p>
-        {groups.length > 0 && (
-          <p>
-            <label>
-              Cohort ring:{' '}
-              <select
-                aria-label="Bulk cohort ring"
-                value={targetGroupId}
-                onChange={(e) => onSetTargetGroupId(e.target.value)}
-              >
-                <option value="">All rings</option>
-                {groups.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    {g.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </p>
-        )}
       </div>
 
       <div className="inspector-section" data-testid="bulk-rma-swap">

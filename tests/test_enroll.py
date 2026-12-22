@@ -833,3 +833,68 @@ async def test_device_enrolled_is_emitted_on_ff_events(
     assert payload["fw_version"] == "1.4.2"
     event = DeviceEvent.model_validate(payload)
     assert event.at <= now_utc() + dt.timedelta(seconds=5)
+
+
+async def test_enroll_rejects_cross_project_decommissioned_and_self_parent_and_rate_limits_atomically(
+    enroll_app: FastAPI, engine: AsyncEngine
+) -> None:
+    """FC-7 & FC-8: invalid parent_device_id returns 400 UNKNOWN_PARENT; concurrent bursts respect rate limit."""
+    admin = await login_admin(enroll_app)
+    hdr = {"Authorization": f"Bearer {admin}"}
+    async with client_for(enroll_app, base_url=BASE_URL) as client:
+        assert (
+            await client.post("/v1/projects", headers=hdr, json={"slug": "other", "name": "Other"})
+        ).status_code == 201
+        r_tok_other = await client.post(
+            "/v1/enrollment-tokens?project=other", headers=hdr, json={"group_id": None}
+        )
+        assert r_tok_other.status_code == 201
+        other_tok = r_tok_other.json()["token"]
+
+    # Enroll parent in project `other` and a decommissioned parent in `default`.
+    assert (
+        await post_enroll(enroll_app, enroll_body(other_tok, "a4cf12b3de91"))
+    ).status_code == 200
+    def_tok_1 = (await issue_token(enroll_app))["token"]
+    assert (
+        await post_enroll(enroll_app, enroll_body(def_tok_1, "a4cf12b3de92"))
+    ).status_code == 200
+    await execute(
+        engine,
+        "UPDATE devices SET decommissioned_at = now() WHERE device_id = :d",
+        d="a4cf12b3de92",
+    )
+
+    child_tok = (await issue_token(enroll_app))["token"]
+    # 1. Cross-project parent -> 400 UNKNOWN_PARENT (token NOT burned).
+    r_xproj = await post_enroll(
+        enroll_app, enroll_body(child_tok, "a4cf12b3de93", parent_device_id="a4cf12b3de91")
+    )
+    assert r_xproj.status_code == 400
+    assert r_xproj.json()["detail"] == "unknown parent device"
+
+    # 2. Decommissioned parent -> 400 UNKNOWN_PARENT.
+    r_decom = await post_enroll(
+        enroll_app, enroll_body(child_tok, "a4cf12b3de93", parent_device_id="a4cf12b3de92")
+    )
+    assert r_decom.status_code == 400
+    assert r_decom.json()["detail"] == "unknown parent device"
+
+    # 3. Self parent -> 400 UNKNOWN_PARENT.
+    r_self = await post_enroll(
+        enroll_app, enroll_body(child_tok, "a4cf12b3de93", parent_device_id="a4cf12b3de93")
+    )
+    assert r_self.status_code == 400
+    assert r_self.json()["detail"] == "unknown parent device"
+
+    # FC-8: Atomic reservation prevents concurrent invalid bursts from exceeding per_key limit.
+    enroll_app.state.enroll_limiter = FixedWindowLimiter(per_key=2, per_global=10, window_s=60)
+    responses = await asyncio.gather(
+        *[
+            post_enroll(enroll_app, enroll_body("ffe_invalid_token_burst", f"a4cf12b3de9{i}"))
+            for i in range(4, 9)
+        ]
+    )
+    codes = sorted(r.status_code for r in responses)
+    assert codes.count(401) == 2
+    assert codes.count(429) == 3

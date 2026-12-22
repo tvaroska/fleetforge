@@ -17,6 +17,7 @@ from fleetforge.api.eventstream import EventHub, PostgresEventListener
 from fleetforge.config import Settings
 from fleetforge.db.base import asyncpg_dsn, get_sessionmaker
 from fleetforge.events import DeviceEvent, EventType
+from fleetforge.ingest import otel
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +105,7 @@ def _start_background_tasks(
     app: FastAPI,
     settings: Settings,
     listener_factory: Callable[..., Any] | None,
-) -> tuple[asyncio.Task[None], asyncio.Task[None] | None]:
+) -> tuple[asyncio.Task[None], asyncio.Task[None] | None, asyncio.Task[None]]:
     hub: EventHub = app.state.event_hub
     sessionmaker = _resolve_sessionmaker(app)
 
@@ -140,22 +141,26 @@ def _start_background_tasks(
         )
     else:
         logger.info("rollout reconcile loop disabled (rollout_reconcile_interval_s <= 0)")
-    return listener_task, reconcile_task
+    otel_task = asyncio.create_task(otel.otel_export_loop(), name="ff-otel-export")
+    return listener_task, reconcile_task, otel_task
 
 
 def build_lifespan(
     settings: Settings | None,
     listener_factory: Callable[..., Any] | None = None,
 ) -> Callable[[FastAPI], contextlib.AbstractAsyncContextManager[None]]:
-    """Build the per-app lifespan managing `ff_events` LISTEN and rollout reconciliation."""
+    """Build the per-app lifespan managing `ff_events` LISTEN, rollout reconciliation, and OTel export."""
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         hub: EventHub = app.state.event_hub
         listener_task: asyncio.Task[None] | None = None
         reconcile_task: asyncio.Task[None] | None = None
+        otel_task: asyncio.Task[None] | None = None
         if settings is not None:
-            listener_task, reconcile_task = _start_background_tasks(app, settings, listener_factory)
+            listener_task, reconcile_task, otel_task = _start_background_tasks(
+                app, settings, listener_factory
+            )
         else:
             logger.warning(
                 "no settings: the ff_events listener is not running, so /v1/events would "
@@ -166,6 +171,10 @@ def build_lifespan(
         finally:
             await _cancel_task(reconcile_task)
             await _cancel_task(listener_task)
+            await _cancel_task(otel_task)
+            if otel_task is not None:
+                await otel.flush_otel_queue()
+                await otel.close_otel_client()
             hub.close_all()
 
     return lifespan

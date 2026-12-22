@@ -211,15 +211,20 @@ def idf_build(run: Run, name: str, body: str, target: str, expected_rows: list[R
     run.passed(f"{label} app version", version)
 
 
-def phase_builds(run: Run, skip_idf: bool) -> None:
-    run.say("\n== Phase 1: build from the READMEs ==")
-    arduino = require_blocks(
-        (run.tree / ARDUINO_README).read_text(), REQUIRED_BLOCKS[ARDUINO_README], ARDUINO_README
-    )
-    idf = require_blocks(
-        (run.tree / IDF_README).read_text(), REQUIRED_BLOCKS[IDF_README], IDF_README
+def _verify_fresh_pio_core(run: Run, core: Path) -> None:
+    platform_json = core / "platforms" / "espressif32" / "platform.json"
+    if not platform_json.is_file():
+        raise QuickstartError(f"{platform_json} missing after the build from an empty core")
+    version = json.loads(platform_json.read_text()).get("version")
+    if version != PINNED_PLATFORM_VERSION:
+        raise QuickstartError(f"{platform_json}: version {version}, pin is 55.03.312-1")
+    run.passed(
+        "fresh PlatformIO core",
+        f"empty before; {platform_json}: platform espressif32 {version} installed from the pin",
     )
 
+
+def _phase_arduino_builds(run: Run, arduino: dict[str, str]) -> None:
     sketch = run.tree / SKETCH
     original = sketch.read_text()
     core = Path(run.block_env["PLATFORMIO_CORE_DIR"]) if run.block_env else None
@@ -229,16 +234,7 @@ def phase_builds(run: Run, skip_idf: bool) -> None:
     check_envs(run, "Arduino build A", out, PIO_ENVS)
     check_no_warnings(run, "Arduino build A", out)
     if core is not None:
-        platform_json = core / "platforms" / "espressif32" / "platform.json"
-        if not platform_json.is_file():
-            raise QuickstartError(f"{platform_json} missing after the build from an empty core")
-        version = json.loads(platform_json.read_text()).get("version")
-        if version != PINNED_PLATFORM_VERSION:
-            raise QuickstartError(f"{platform_json}: version {version}, pin is 55.03.312-1")
-        run.passed(
-            "fresh PlatformIO core",
-            f"empty before; {platform_json}: platform espressif32 {version} installed from the pin",
-        )
+        _verify_fresh_pio_core(run, core)
     pio = run.tree / ARDUINO_DIR / ".pio" / "build"
     for env in PIO_ENVS:
         check_app(run, f"Arduino A {env}", _size(pio / env / "firmware.bin"))
@@ -269,6 +265,16 @@ def phase_builds(run: Run, skip_idf: bool) -> None:
     run.passed("Arduino B differs from A", "yes")
     sketch.write_text(original)
 
+
+def phase_builds(run: Run, skip_idf: bool) -> None:
+    run.say("\n== Phase 1: build from the READMEs ==")
+    arduino = require_blocks(
+        (run.tree / ARDUINO_README).read_text(), REQUIRED_BLOCKS[ARDUINO_README], ARDUINO_README
+    )
+    idf = require_blocks(
+        (run.tree / IDF_README).read_text(), REQUIRED_BLOCKS[IDF_README], IDF_README
+    )
+    _phase_arduino_builds(run, arduino)
     if skip_idf:
         run.say("  SKIP  ESP-IDF builds (--skip-idf)")
         return
@@ -396,112 +402,32 @@ def just(
     return run_logged(run, ["just", *args], log_name, env=env, timeout=timeout)
 
 
-def build_bundles(
+def _build_variant_bundle(
     run: Run,
-    version_b: str,
-    version_r: str,
-    version_f: str,
-    version_t: str,
-    version_w: str,
     *,
-    only_safe_window: bool = False,
-) -> Bundles:
-    """Build QEMU bundles A, B, W (and R, F, T unless `only_safe_window`)."""
-    bundle = run.tree / "lib-qemu" / ".pio" / "bundle" / "esp32-qemu"
-    plain_env = {k: v for k, v in os.environ.items() if k != "PLATFORMIO_BUILD_FLAGS"}
-    just(run, "lib-bundle", "esp32-qemu", log_name="lib-bundle-A.log", env=plain_env)
-    bundle_a = run.work / "bundleA"
-    shutil.copytree(bundle, bundle_a)
+    bundle: Path,
+    sketch: Path,
+    source: str,
+    name: str,
+    env: dict[str, str],
+) -> Path:
+    sketch.write_text(source)
+    just(run, "lib-bundle", "esp32-qemu", log_name=f"lib-bundle-{name}.log", env=env)
+    dest = run.work / f"bundle{name}"
+    shutil.copytree(bundle, dest)
+    return dest
 
-    sketch = run.tree / SKETCH
-    original = sketch.read_text()
-    arduino = require_blocks(
-        sketch.parent.joinpath("README.md").read_text(), ("arduino-edit",), ARDUINO_README
-    )
-    run_block(run, "arduino-edit", arduino["arduino-edit"])
-    run.say(
-        f'  then  "1.1.0" -> "{version_b}" in Basic.ino: a version names one image, and '
-        "a rerun uploading rebuilt 1.1.0 bytes would get 409"
-    )
-    edited = sketch.read_text()
-    if edited.count('"1.1.0"') != 1:
-        raise QuickstartError('arduino-edit left no single "1.1.0" to make run-unique')
-    sketch.write_text(edited.replace('"1.1.0"', f'"{version_b}"'))
-    just(run, "lib-bundle", "esp32-qemu", log_name="lib-bundle-B.log", env=plain_env)
-    bundle_b = run.work / "bundleB"
-    shutil.copytree(bundle, bundle_b)
 
-    sketch.write_text(original)
-    run.say(
-        f"  then  W: safeNow() is a clock that prints its flips (unsafe 60 s of every 80 s), "
-        f'loop() asks it first, "SOS" -> "{WINDOW_MESSAGE}", "1.0.0" -> "{version_w}" (plain '
-        "build): the reboot of an apply must wait for the window"
-    )
-    windowed = _replace_once(original, SAFE_WINDOW_STUB, SAFE_WINDOW_CLOCK)
-    windowed = _replace_once(windowed, LOOP_HEAD, LOOP_HEAD_SAYS)
-    windowed = _replace_once(windowed, '"SOS"', f'"{WINDOW_MESSAGE}"')
-    sketch.write_text(_replace_once(windowed, f'"{VERSION_A}"', f'"{version_w}"'))
-    just(run, "lib-bundle", "esp32-qemu", log_name="lib-bundle-W.log", env=plain_env)
-    bundle_w = run.work / "bundleW"
-    shutil.copytree(bundle, bundle_w)
-    sketch.write_text(original)
-
-    if only_safe_window:
-        shutil.rmtree(bundle)
-        shutil.copytree(bundle_a, bundle)
-        app_a, app_b, app_w = ((b / "app.bin").read_bytes() for b in (bundle_a, bundle_b, bundle_w))
-        if len({app_a, app_b, app_w}) != 3:
-            raise QuickstartError("two of the QEMU bundles A, B, W have the same app.bin")
-        if has_rollback_hook(app_w):
-            raise QuickstartError("bundle W carries the FF_ROLLBACK_TEST hook")
-        run.passed("QEMU bundles (--only-safe-window)", f"A, B, W {len(app_w)} B; all differ")
-        check_app(run, "QEMU bundle W", len(app_w))
-        return Bundles(a=bundle_a, b=bundle_b, w=bundle_w)
-
-    run.say(
-        f'  then  R: "SOS" -> "{ROLLBACK_MESSAGE}", "1.0.0" -> "{version_r}" in Basic.ino, '
-        f"built with PLATFORMIO_BUILD_FLAGS={ROLLBACK_TEST_FLAGS} (fault injection, not a "
-        "README step): an image that never confirms"
-    )
-    broken = _replace_once(original, '"SOS"', f'"{ROLLBACK_MESSAGE}"')
-    sketch.write_text(_replace_once(broken, f'"{VERSION_A}"', f'"{version_r}"'))
-    just(
-        run,
-        "lib-bundle",
-        "esp32-qemu",
-        log_name="lib-bundle-R.log",
-        env={**os.environ, "PLATFORMIO_BUILD_FLAGS": ROLLBACK_TEST_FLAGS},
-    )
-    bundle_r = run.work / "bundleR"
-    shutil.copytree(bundle, bundle_r)
-
-    run.say(
-        f'  then  F: selfTest() answers selfTestDone(false, "{SELFTEST_FAIL_REASON}"), '
-        f'"SOS" -> "{SELFTEST_FAIL_MESSAGE}", "1.0.0" -> "{version_f}" (plain build): the '
-        "self-test fails"
-    )
-    failing = _replace_once(original, SELFTEST_STUB, SELFTEST_FAIL_STUB)
-    failing = _replace_once(failing, '"SOS"', f'"{SELFTEST_FAIL_MESSAGE}"')
-    sketch.write_text(_replace_once(failing, f'"{VERSION_A}"', f'"{version_f}"'))
-    just(run, "lib-bundle", "esp32-qemu", log_name="lib-bundle-F.log", env=plain_env)
-    bundle_f = run.work / "bundleF"
-    shutil.copytree(bundle, bundle_f)
-
-    run.say(
-        f'  then  T: loop() never calls selfTestDone(true), "SOS" -> '
-        f'"{SELFTEST_TIMEOUT_MESSAGE}", "1.0.0" -> "{version_t}" (plain build): the self-test '
-        "never answers"
-    )
-    silent = _replace_once(original, SELFTEST_LOOP_ANSWER, SELFTEST_LOOP_SILENCED)
-    silent = _replace_once(silent, '"SOS"', f'"{SELFTEST_TIMEOUT_MESSAGE}"')
-    sketch.write_text(_replace_once(silent, f'"{VERSION_A}"', f'"{version_t}"'))
-    just(run, "lib-bundle", "esp32-qemu", log_name="lib-bundle-T.log", env=plain_env)
-    bundle_t = run.work / "bundleT"
-    shutil.copytree(bundle, bundle_t)
-
-    sketch.write_text(original)
-    shutil.rmtree(bundle)
-    shutil.copytree(bundle_a, bundle)
+def _verify_all_bundles(
+    run: Run,
+    *,
+    bundle_a: Path,
+    bundle_b: Path,
+    bundle_r: Path,
+    bundle_f: Path,
+    bundle_t: Path,
+    bundle_w: Path,
+) -> None:
     app_a, app_b, app_r, app_f, app_t, app_w = (
         (b / "app.bin").read_bytes()
         for b in (bundle_a, bundle_b, bundle_r, bundle_f, bundle_t, bundle_w)
@@ -532,9 +458,161 @@ def build_bundles(
         f"F {len(app_f)} B, T {len(app_t)} B, W {len(app_w)} B; no rollback hook; all six "
         "app.bin differ",
     )
-    check_app(run, "QEMU bundle F", len(app_f))
-    check_app(run, "QEMU bundle T", len(app_t))
-    check_app(run, "QEMU bundle W", len(app_w))
+    for name, app in (("F", app_f), ("T", app_t), ("W", app_w)):
+        check_app(run, f"QEMU bundle {name}", len(app))
+
+
+def _build_base_bundles(
+    run: Run,
+    bundle: Path,
+    sketch: Path,
+    original: str,
+    version_b: str,
+    version_w: str,
+    plain_env: dict[str, str],
+) -> tuple[Path, Path, Path]:
+    just(run, "lib-bundle", "esp32-qemu", log_name="lib-bundle-A.log", env=plain_env)
+    bundle_a = run.work / "bundleA"
+    shutil.copytree(bundle, bundle_a)
+
+    arduino = require_blocks(
+        sketch.parent.joinpath("README.md").read_text(), ("arduino-edit",), ARDUINO_README
+    )
+    run_block(run, "arduino-edit", arduino["arduino-edit"])
+    run.say(
+        f'  then  "1.1.0" -> "{version_b}" in Basic.ino: a version names one image, and '
+        "a rerun uploading rebuilt 1.1.0 bytes would get 409"
+    )
+    edited = sketch.read_text()
+    if edited.count('"1.1.0"') != 1:
+        raise QuickstartError('arduino-edit left no single "1.1.0" to make run-unique')
+    bundle_b = _build_variant_bundle(
+        run,
+        bundle=bundle,
+        sketch=sketch,
+        source=edited.replace('"1.1.0"', f'"{version_b}"'),
+        name="B",
+        env=plain_env,
+    )
+
+    run.say(
+        f"  then  W: safeNow() is a clock that prints its flips (unsafe 60 s of every 80 s), "
+        f'loop() asks it first, "SOS" -> "{WINDOW_MESSAGE}", "1.0.0" -> "{version_w}" (plain '
+        "build): the reboot of an apply must wait for the window"
+    )
+    windowed = _replace_once(original, SAFE_WINDOW_STUB, SAFE_WINDOW_CLOCK)
+    windowed = _replace_once(windowed, LOOP_HEAD, LOOP_HEAD_SAYS)
+    windowed = _replace_once(windowed, '"SOS"', f'"{WINDOW_MESSAGE}"')
+    bundle_w = _build_variant_bundle(
+        run,
+        bundle=bundle,
+        sketch=sketch,
+        source=_replace_once(windowed, f'"{VERSION_A}"', f'"{version_w}"'),
+        name="W",
+        env=plain_env,
+    )
+    sketch.write_text(original)
+    return bundle_a, bundle_b, bundle_w
+
+
+def build_bundles(
+    run: Run,
+    version_b: str,
+    version_r: str,
+    version_f: str,
+    version_t: str,
+    version_w: str,
+    *,
+    only_safe_window: bool = False,
+) -> Bundles:
+    """Build QEMU bundles A, B, W (and R, F, T unless `only_safe_window`)."""
+    bundle = run.tree / "lib-qemu" / ".pio" / "bundle" / "esp32-qemu"
+    plain_env = {k: v for k, v in os.environ.items() if k != "PLATFORMIO_BUILD_FLAGS"}
+    sketch = run.tree / SKETCH
+    original = sketch.read_text()
+    bundle_a, bundle_b, bundle_w = _build_base_bundles(
+        run, bundle, sketch, original, version_b, version_w, plain_env
+    )
+
+    if only_safe_window:
+        shutil.rmtree(bundle)
+        shutil.copytree(bundle_a, bundle)
+        app_a, app_b, app_w = ((b / "app.bin").read_bytes() for b in (bundle_a, bundle_b, bundle_w))
+        if len({app_a, app_b, app_w}) != 3:
+            raise QuickstartError("two of the QEMU bundles A, B, W have the same app.bin")
+        if has_rollback_hook(app_w):
+            raise QuickstartError("bundle W carries the FF_ROLLBACK_TEST hook")
+        run.passed("QEMU bundles (--only-safe-window)", f"A, B, W {len(app_w)} B; all differ")
+        check_app(run, "QEMU bundle W", len(app_w))
+        return Bundles(a=bundle_a, b=bundle_b, w=bundle_w)
+
+    run.say(
+        f'  then  R: "SOS" -> "{ROLLBACK_MESSAGE}", "1.0.0" -> "{version_r}" in Basic.ino, '
+        f"built with PLATFORMIO_BUILD_FLAGS={ROLLBACK_TEST_FLAGS} (fault injection, not a "
+        "README step): an image that never confirms"
+    )
+    broken = _replace_once(
+        _replace_once(original, '"SOS"', f'"{ROLLBACK_MESSAGE}"'),
+        f'"{VERSION_A}"',
+        f'"{version_r}"',
+    )
+    bundle_r = _build_variant_bundle(
+        run,
+        bundle=bundle,
+        sketch=sketch,
+        source=broken,
+        name="R",
+        env={**os.environ, "PLATFORMIO_BUILD_FLAGS": ROLLBACK_TEST_FLAGS},
+    )
+
+    run.say(
+        f'  then  F: selfTest() answers selfTestDone(false, "{SELFTEST_FAIL_REASON}"), '
+        f'"SOS" -> "{SELFTEST_FAIL_MESSAGE}", "1.0.0" -> "{version_f}" (plain build): the '
+        "self-test fails"
+    )
+    failing = _replace_once(
+        _replace_once(
+            _replace_once(original, SELFTEST_STUB, SELFTEST_FAIL_STUB),
+            '"SOS"',
+            f'"{SELFTEST_FAIL_MESSAGE}"',
+        ),
+        f'"{VERSION_A}"',
+        f'"{version_f}"',
+    )
+    bundle_f = _build_variant_bundle(
+        run, bundle=bundle, sketch=sketch, source=failing, name="F", env=plain_env
+    )
+
+    run.say(
+        f'  then  T: loop() never calls selfTestDone(true), "SOS" -> '
+        f'"{SELFTEST_TIMEOUT_MESSAGE}", "1.0.0" -> "{version_t}" (plain build): the self-test '
+        "never answers"
+    )
+    silent = _replace_once(
+        _replace_once(
+            _replace_once(original, SELFTEST_LOOP_ANSWER, SELFTEST_LOOP_SILENCED),
+            '"SOS"',
+            f'"{SELFTEST_TIMEOUT_MESSAGE}"',
+        ),
+        f'"{VERSION_A}"',
+        f'"{version_t}"',
+    )
+    bundle_t = _build_variant_bundle(
+        run, bundle=bundle, sketch=sketch, source=silent, name="T", env=plain_env
+    )
+
+    sketch.write_text(original)
+    shutil.rmtree(bundle)
+    shutil.copytree(bundle_a, bundle)
+    _verify_all_bundles(
+        run,
+        bundle_a=bundle_a,
+        bundle_b=bundle_b,
+        bundle_r=bundle_r,
+        bundle_f=bundle_f,
+        bundle_t=bundle_t,
+        bundle_w=bundle_w,
+    )
     return Bundles(a=bundle_a, b=bundle_b, w=bundle_w, r=bundle_r, f=bundle_f, t=bundle_t)
 
 

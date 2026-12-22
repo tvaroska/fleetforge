@@ -751,3 +751,89 @@ async def test_firebase_and_reset_password_rate_limiting_is_atomic(
         )
         assert r3.status_code == 429, r3.text
         assert r4.status_code == 429, r4.text
+
+
+async def test_non_superadmin_cannot_hijack_email_or_trigger_password_reset(
+    admin_app: FastAPI,
+    engine: AsyncEngine,
+    clean_tables: None,
+    fb_env: FbEnv,
+) -> None:
+    """FC-3: non-superadmins cannot change email, trigger Firebase reset emails, or bind a superadmin email onto a non-superadmin row."""
+    _ = clean_tables
+    fake_fb, reconfigure = fb_env
+    reconfigure(firebase_superadmin_emails="boss@example.com")
+    admin_headers = _bearer(await login_admin(admin_app, TEST_PASSWORD))
+
+    async with client_for(admin_app, base_url="https://testserver") as client:
+        r = await client.post(
+            "/v1/users",
+            headers=admin_headers,
+            json={
+                "username": "mallory",
+                "email": "mallory@example.com",
+                "password": "mallory-password-123",
+                "is_superadmin": False,
+                "project": "default",
+                "role": "operator",
+            },
+        )
+        assert r.status_code == 201, r.text
+        login_res = await client.post(
+            "/v1/auth/login",
+            json={"username": "mallory", "password": "mallory-password-123"},
+        )
+        assert login_res.status_code == 200, login_res.text
+        mallory_hdr = _bearer(login_res.cookies["ff_session"])
+
+        # Self-service email change on /v1/auth/me -> 403; unchanged email stays allowed.
+        assert (
+            await client.patch(
+                "/v1/auth/me",
+                headers=mallory_hdr,
+                json={"email": "boss@example.com"},
+            )
+        ).status_code == 403
+        assert (
+            await client.patch(
+                "/v1/auth/me",
+                headers=mallory_hdr,
+                json={"display_name": "Mallory", "email": "mallory@example.com"},
+            )
+        ).status_code == 200
+
+        # Non-superadmin email change or send_password_reset on /v1/users/{self} -> 403.
+        assert (
+            await client.patch(
+                "/v1/users/mallory",
+                headers=mallory_hdr,
+                json={"email": "boss@example.com"},
+            )
+        ).status_code == 403
+        assert (
+            await client.patch(
+                "/v1/users/mallory",
+                headers=mallory_hdr,
+                json={"send_password_reset": True},
+            )
+        ).status_code == 403
+        assert fake_fb.reset_emails_sent == []
+
+        # Defense in depth: even if a non-superadmin row carries a superadmin email or local password,
+        # Firebase login refuses to bind onto it with 403.
+        async with AsyncSession(engine) as session:
+            await session.execute(
+                text("UPDATE users SET email = 'boss@example.com' WHERE username = 'mallory'")
+            )
+            await session.commit()
+        fake_fb.register(
+            email="boss@example.com",
+            password="boss-fb-pw",
+            uid="boss-uid-1",
+            id_token="tok-boss-uid-1-00000000000000000000",
+        )
+        r_fb = await client.post(
+            "/v1/auth/firebase",
+            json={"id_token": "tok-boss-uid-1-00000000000000000000"},
+        )
+        assert r_fb.status_code == 403, r_fb.text

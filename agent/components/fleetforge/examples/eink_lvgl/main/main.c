@@ -87,7 +87,6 @@ void app_main(void)
     while (!ff_is_connected()) {
         vTaskDelay(pdMS_TO_TICKS(200));
     }
-    ff_selftest_report(true, NULL);
 
     s_busy = true;
     int64_t t0 = esp_timer_get_time();
@@ -101,6 +100,15 @@ void app_main(void)
         ff_logf('I', "showing \"%s (%s)\" (%.0f ms)", MESSAGE, ff_identity_fw_version(), ms);
     } else {
         ff_logf('E', "display failed at %s: %s", stage, esp_err_to_name(err));
+    }
+
+    const bool ok = (err == ESP_OK);
+    const char *reason = ok ? NULL : stage;
+    for (int attempt = 0; attempt < 25; attempt++) {
+        if (ff_selftest_report(ok, reason) != ESP_ERR_INVALID_STATE) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 
     for (;;) {

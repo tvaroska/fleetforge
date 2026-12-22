@@ -140,6 +140,7 @@ async def _resolve_invited_firebase_user(
     limiter: FixedWindowLimiter,
     *,
     record_on_reject: bool = True,
+    allow_local_password_binding: bool = False,
 ) -> User:
     """Resolve an invited `User` row for `identity` (or bootstrap a configured superadmin email)."""
     email = identity.email.strip().lower()
@@ -152,8 +153,10 @@ async def _resolve_invited_firebase_user(
             detail="this email address has not been verified",
         )
 
+    matched_by_uid = True
     user = await session.scalar(select(User).where(User.firebase_uid == identity.uid))
     if user is None:
+        matched_by_uid = False
         user = await session.scalar(select(User).where(User.email == email))
     if user is None:
         if email in superadmin_emails:
@@ -175,6 +178,7 @@ async def _resolve_invited_firebase_user(
             )
             session.add(user)
             await session.flush()
+            matched_by_uid = True
         else:
             if record_on_reject:
                 limiter.record_failure(key)
@@ -193,6 +197,30 @@ async def _resolve_invited_firebase_user(
             detail="invalid credentials",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    if not matched_by_uid and user.firebase_uid is None:
+        if email in superadmin_emails and not user.is_superadmin:
+            if record_on_reject:
+                limiter.record_failure(key)
+            logger.warning(
+                "firebase login refused binding superadmin email %s onto non-superadmin user %s",
+                email,
+                user.username,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="cannot bind superadmin Firebase identity to a non-superadmin account",
+            )
+        if user.password_hash is not None and not allow_local_password_binding:
+            if record_on_reject:
+                limiter.record_failure(key)
+            logger.warning(
+                "firebase login refused binding onto local-password account %s", user.username
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="cannot bind Firebase identity to a local-password account",
+            )
 
     if user.firebase_uid != identity.uid:
         if user.firebase_uid is not None and user.firebase_uid != identity.uid:
@@ -563,6 +591,7 @@ async def reset_password(
             key,
             limiter,
             record_on_reject=False,
+            allow_local_password_binding=True,
         )
         resolved.password_hash = pw_hash
         resolved.updated_at = now_utc()
@@ -704,6 +733,13 @@ async def update_me(
         if user is None:
             user = await session.scalar(select(User).where(User.username == admin.subject))
         if user is None and not admin.is_superadmin:
+            raise FORBIDDEN
+        if (
+            not admin.is_superadmin
+            and user is not None
+            and "email" in body.model_fields_set
+            and body.email != user.email
+        ):
             raise FORBIDDEN
 
         expected_hash = (

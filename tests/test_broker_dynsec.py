@@ -350,6 +350,7 @@ async def test_enroll_device_upsert_resets_transient_health_and_cfg_columns() ->
         return _FakeScalarResult()
 
     fake_session = MagicMock()
+    fake_session.scalar = AsyncMock(return_value=None)
     fake_session.scalars = AsyncMock(side_effect=_fake_scalars)
     fake_session.flush = AsyncMock()
 

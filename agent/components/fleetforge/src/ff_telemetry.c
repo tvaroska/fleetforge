@@ -134,10 +134,20 @@ static void format_value(double value, char *out, size_t len)
     }
 }
 
-/* Build one payload in s_payload from the oldest unsent sample. Returns how many samples it
- * holds (0: nothing to send), with the last one's seq and the `dropped` it reported. */
-static int build_payload(int *len_out, uint32_t *last_seq, uint32_t *dropped_reported)
+/* Build one payload into caller storage `out` (size `out_cap`) from the oldest unsent sample.
+ * Returns how many samples it holds (0: nothing to send, -1: unsent samples did not fit in
+ * `out_cap`), with the last one's seq and the `dropped` it reported. */
+static int build_payload(char *out, size_t out_cap, int *len_out, uint32_t *last_seq,
+                         uint32_t *dropped_reported)
 {
+    if (out == NULL || out_cap == 0) {
+        return -1;
+    }
+    size_t max_payload = out_cap - 1;
+    if (max_payload > FF_TELEMETRY_PAYLOAD_MAX) {
+        max_payload = FF_TELEMETRY_PAYLOAD_MAX;
+    }
+
     portENTER_CRITICAL(&s_lock);
     uint32_t seq = s_unsent;
     const uint32_t head = s_head; /* samples recorded after now_us below wait for the next */
@@ -150,8 +160,10 @@ static int build_payload(int *len_out, uint32_t *last_seq, uint32_t *dropped_rep
      * instant, and none is negative. */
     const int64_t now_us = esp_timer_get_time();
 
-    int len = snprintf(s_payload, sizeof(s_payload), "{\"dropped\":%" PRIu32 ",\"samples\":[",
-                       dropped);
+    int len = snprintf(out, max_payload + 1, "{\"dropped\":%" PRIu32 ",\"samples\":[", dropped);
+    if (len <= 0 || (size_t)len + 2 > max_payload) {
+        return -1;
+    }
     int count = 0;
     while (true) {
         sample_t copy;
@@ -177,20 +189,20 @@ static int build_payload(int *len_out, uint32_t *last_seq, uint32_t *dropped_rep
                                "%s{\"age_ms\":%" PRId64 ",\"name\":\"%s\",\"value\":%s}",
                                count > 0 ? "," : "", (now_us - copy.t_us) / 1000, copy.name,
                                value_text);
-        /* +2 for the closing `]}`. The first entry always fits: it is at most ~110 B. */
-        if (n <= 0 || n >= (int)sizeof(entry) || len + n + 2 > FF_TELEMETRY_PAYLOAD_MAX) {
+        /* +2 for the closing `]}`. */
+        if (n <= 0 || n >= (int)sizeof(entry) || (size_t)len + (size_t)n + 2 > max_payload) {
             break;
         }
-        memcpy(s_payload + len, entry, (size_t)n);
+        memcpy(out + len, entry, (size_t)n);
         len += n;
         count++;
         *last_seq = copy.seq;
         seq = copy.seq + 1;
     }
     if (count == 0) {
-        return 0;
+        return -1;
     }
-    memcpy(s_payload + len, "]}", 3);
+    memcpy(out + len, "]}", 3);
     *len_out = len + 2;
     *dropped_reported = dropped;
     return count;
@@ -203,8 +215,9 @@ static bool publish_one(void)
     int len = 0;
     uint32_t last_seq = 0;
     uint32_t dropped_reported = 0;
-    const int count = build_payload(&len, &last_seq, &dropped_reported);
-    if (count == 0) {
+    const int count =
+        build_payload(s_payload, sizeof(s_payload), &len, &last_seq, &dropped_reported);
+    if (count <= 0) {
         return false;
     }
     /* QoS 0, retain 0: property 4. */
@@ -284,15 +297,11 @@ int ff_telemetry_drain_json(char *buf, size_t cap)
     int len = 0;
     uint32_t last_seq = 0;
     uint32_t dropped_reported = 0;
-    const int count = build_payload(&len, &last_seq, &dropped_reported);
-    if (count == 0) {
+    const int count = build_payload(buf, cap, &len, &last_seq, &dropped_reported);
+    if (count <= 0) {
         buf[0] = '\0';
-        return 0;
+        return count;
     }
-    if ((size_t)len + 1 > cap) {
-        return -1;
-    }
-    memcpy(buf, s_payload, (size_t)len + 1);
     portENTER_CRITICAL(&s_lock);
     if ((int32_t)(last_seq + 1 - s_unsent) > 0) {
         s_unsent = last_seq + 1;

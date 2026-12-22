@@ -23,7 +23,6 @@ from fleetforge.simulator.device import DeviceIdentity
 from tests.agent_src import COMPONENT_SRC, extract_c_function, read_c_family
 from tests.agent_test_helpers import (
     DEVICE_PROTOCOL,
-    FF_IDENTITY_C,
     _code,
     _function_body,
 )
@@ -46,7 +45,7 @@ def _spec_hb_example_text() -> str:
 
 
 def _heartbeat_body() -> str:
-    return _function_body(_code(FF_IDENTITY_C), "ff_identity_heartbeat_json")
+    return _function_body(_code(read_c_family("ff_identity")), "ff_identity_heartbeat_json")
 
 
 def _firmware_hb_keys() -> list[str]:
@@ -113,7 +112,7 @@ def test_boot_ok_is_read_per_heartbeat() -> None:
     boot that confirmed; also treating `ESP_OTA_IMG_NEW` as not-ok would make an image on a
     rollback-less bootloader a permanent false alarm (DECISIONS 2026-10-15, R4-fw-1).
     """
-    source = _code(FF_IDENTITY_C)
+    source = _code(read_c_family("ff_identity"))
     hb = _heartbeat_body()
     assert re.search(r'append_bool_field\([^;]*?"boot_ok",\s*boot_ok\(\)\)', hb)
 

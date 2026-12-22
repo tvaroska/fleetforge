@@ -535,6 +535,14 @@ async def visible_projects_with_roles(
 ) -> list[tuple[Project, str]]:
     """Single source of truth for projects visible to `admin` and their effective role (A-12)."""
     if admin.project_id is not None:
+        if admin.user_id is not None:
+            user = await session.get(User, admin.user_id)
+            if user is None or user.disabled_at is not None:
+                return []
+            if not user.is_superadmin:
+                member = await session.get(ProjectMember, (admin.project_id, admin.user_id))
+                if member is None:
+                    return []
         proj = await session.get(Project, admin.project_id)
         return [(proj, "token")] if proj is not None else []
 
@@ -567,6 +575,14 @@ async def visible_project_ids(
     many projects at once and must filter instead of refusing.
     """
     if admin.project_id is not None:
+        if admin.user_id is not None:
+            user = await session.get(User, admin.user_id)
+            if user is None or user.disabled_at is not None:
+                return frozenset()
+            if not user.is_superadmin:
+                member = await session.get(ProjectMember, (admin.project_id, admin.user_id))
+                if member is None:
+                    return frozenset()
         return frozenset({admin.project_id})
     if admin.is_superadmin:
         return None

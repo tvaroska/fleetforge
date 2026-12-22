@@ -273,6 +273,10 @@ static void clear_sync_in_flight(bool failed)
 
 static void run_secrets_sync(void)
 {
+    portENTER_CRITICAL(&s_sec_lock);
+    const uint32_t target_at_start = s_target_rev;
+    portEXIT_CRITICAL(&s_sec_lock);
+
     if (s_cfg == NULL || s_cred == NULL || s_cfg->api_base[0] == '\0' ||
         s_cred->device_id[0] == '\0' || s_cred->mqtt_pass[0] == '\0') {
         clear_sync_in_flight(true);
@@ -331,7 +335,9 @@ static void run_secrets_sync(void)
 
     char *response = calloc(1, SECRETS_MAX_RESPONSE + 1);
     if (response == NULL) {
-        s_failed_rev = s_target_rev;
+        portENTER_CRITICAL(&s_sec_lock);
+        s_failed_rev = target_at_start;
+        portEXIT_CRITICAL(&s_sec_lock);
         goto done;
     }
 
@@ -368,7 +374,9 @@ static void run_secrets_sync(void)
     }
 
     if (!fetched) {
-        s_failed_rev = s_target_rev;
+        portENTER_CRITICAL(&s_sec_lock);
+        s_failed_rev = target_at_start;
+        portEXIT_CRITICAL(&s_sec_lock);
         goto done;
     }
 
@@ -381,14 +389,16 @@ static void run_secrets_sync(void)
                                ? UINT32_MAX
                                : (uint32_t)rev_item->valuedouble;
             if (store_secrets_json(secrets_obj, rev) == ESP_OK) {
+                portENTER_CRITICAL(&s_sec_lock);
                 s_local_rev = rev;
-                s_failed_rev = 0;
+                s_failed_rev = (rev < target_at_start) ? target_at_start : 0;
                 s_retry_rounds = 0;
-                if (s_retry_timer != NULL) {
-                    (void)esp_timer_stop(s_retry_timer);
-                }
                 if (s_target_rev < rev) {
                     s_target_rev = rev;
+                }
+                portEXIT_CRITICAL(&s_sec_lock);
+                if (s_retry_timer != NULL) {
+                    (void)esp_timer_stop(s_retry_timer);
                 }
                 ESP_LOGI(TAG, "synced secrets_rev %" PRIu32 " to NVS", rev);
                 if (s_client != NULL && s_topic_announce[0] != '\0') {
@@ -400,14 +410,20 @@ static void run_secrets_sync(void)
                     }
                 }
             } else {
-                s_failed_rev = s_target_rev;
+                portENTER_CRITICAL(&s_sec_lock);
+                s_failed_rev = target_at_start;
+                portEXIT_CRITICAL(&s_sec_lock);
             }
         } else {
-            s_failed_rev = s_target_rev;
+            portENTER_CRITICAL(&s_sec_lock);
+            s_failed_rev = target_at_start;
+            portEXIT_CRITICAL(&s_sec_lock);
         }
         cJSON_Delete(root);
     } else {
-        s_failed_rev = s_target_rev;
+        portENTER_CRITICAL(&s_sec_lock);
+        s_failed_rev = target_at_start;
+        portEXIT_CRITICAL(&s_sec_lock);
     }
 
 done:
@@ -418,8 +434,20 @@ done:
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     free_scratch(scratch);
-    clear_sync_in_flight(false);
-    if (s_local_rev < s_target_rev) {
+
+    bool resync_now = false;
+    bool need_periodic_retry = false;
+    portENTER_CRITICAL(&s_sec_lock);
+    if (s_local_rev < s_target_rev && s_failed_rev < s_target_rev && s_sec_task != NULL) {
+        resync_now = true;
+    } else {
+        s_sync_in_flight = false;
+        need_periodic_retry = (s_local_rev < s_target_rev);
+    }
+    portEXIT_CRITICAL(&s_sec_lock);
+    if (resync_now) {
+        xTaskNotifyGive(s_sec_task);
+    } else if (need_periodic_retry) {
         schedule_periodic_retry();
     }
 }

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from pydantic import ValidationError
@@ -774,3 +775,132 @@ def test_decrypt_with_missing_key_fails_closed() -> None:
     session.get = AsyncMock(return_value=proj)
     resolved = asyncio.run(_resolve_project_otel(session, dev, settings=unconfigured))
     assert resolved is None
+
+
+def test_otel_rejects_non_ascii_headers_and_export_loop_survives_bad_batch() -> None:
+    """FC-6: non-ASCII headers fail validation cleanly and `otel_export_loop` survives bad batches."""
+    from fleetforge.api.schemas_iam import ProjectCreate, ProjectUpdate
+    from fleetforge.ingest import otel
+
+    with pytest.raises(ValueError, match="ASCII"):
+        otel.parse_otel_headers("Authorization=Bearer café")
+    with pytest.raises(ValueError, match="ASCII"):
+        ProjectCreate(slug="bad-hdr", name="Bad", otel_headers="Authorization=Bearer café")
+    with pytest.raises(ValueError, match="ASCII"):
+        ProjectUpdate(ci_webhook_header="X-Hook: café")
+
+    async def _run_loop_resilience() -> list[str]:
+        sent: list[str] = []
+        queue = otel.get_otel_queue()
+        while not queue.empty():
+            queue.get_nowait()
+            queue.task_done()
+        queue.put_nowait(
+            otel.OtelExportBatch(
+                signal="logs",
+                device_id="a4cf12b3de01",
+                url="https://otlp.example.com/v1/logs",
+                headers={"Authorization": "Bearer café"},
+                body={"resourceLogs": []},
+            )
+        )
+        queue.put_nowait(
+            otel.OtelExportBatch(
+                signal="logs",
+                device_id="a4cf12b3de01",
+                url="https://otlp.example.com/v1/logs",
+                headers={"Authorization": "Bearer ok"},
+                body={"resourceLogs": [{"ok": True}]},
+            )
+        )
+
+        async def _fake_send(batch: otel.OtelExportBatch) -> bool:
+            if "café" in batch.headers.get("Authorization", ""):
+                raise RuntimeError("boom on bad batch")
+            sent.append(batch.url)
+            return True
+
+        orig = otel.send_otel_batch
+        otel.send_otel_batch = _fake_send
+        try:
+            task = asyncio.create_task(otel.otel_export_loop())
+            await asyncio.wait_for(queue.join(), timeout=2.0)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        finally:
+            otel.send_otel_batch = orig
+        return sent
+
+    assert asyncio.run(_run_loop_resilience()) == ["https://otlp.example.com/v1/logs"]
+
+    async def _run_send_unicode_error() -> bool:
+        bad_batch = otel.OtelExportBatch(
+            signal="logs",
+            device_id="a4cf12b3de01",
+            url="https://otlp.example.com/v1/logs",
+            headers={"Authorization": "Bearer café"},
+            body={"resourceLogs": []},
+            require_public_https=False,
+        )
+        orig_client = otel._env_otel_client
+        otel._env_otel_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _req: httpx.Response(200))
+        )
+        try:
+            return await otel.send_otel_batch(bad_batch)
+        finally:
+            await otel._env_otel_client.aclose()
+            otel._env_otel_client = orig_client
+
+    assert asyncio.run(_run_send_unicode_error()) is False
+
+
+async def test_missing_encryption_key_returns_503_and_webhook_errors_do_not_500(
+    engine: AsyncEngine, clean_tables: None
+) -> None:
+    """FC-11: missing encryption keys answer 503 (not 500) and corrupt webhook headers degrade cleanly."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from fleetforge.api.deps import get_sessionmaker, get_settings
+    from fleetforge.api.main import create_app
+    from fleetforge.api.routers.projects import _trigger_ci_webhook
+    from tests.conftest import TEST_PASSWORD, client_for, login_admin
+
+    _ = clean_tables
+    unkeyed = settings_for_tests(
+        secrets_encryption_key=None,
+        artifact_url_secret=None,
+    )
+    app = create_app(settings_override=unkeyed)
+    sm = async_sessionmaker(engine, expire_on_commit=False)
+    app.dependency_overrides[get_sessionmaker] = lambda: sm
+    app.dependency_overrides[get_settings] = lambda: unkeyed
+
+    token = await login_admin(app, TEST_PASSWORD)
+    headers = {"Authorization": f"Bearer {token}"}
+    async with client_for(app, base_url="https://testserver") as client:
+        r_sec = await client.put(
+            "/v1/projects/default/secrets/API_KEY",
+            headers=headers,
+            json={"value": "super-secret"},
+        )
+        assert r_sec.status_code == 503, r_sec.text
+
+        r_proj = await client.patch(
+            "/v1/projects/default",
+            headers=headers,
+            json={"otel_headers": "Authorization=Bearer tok"},
+        )
+        assert r_proj.status_code == 503, r_proj.text
+
+    # Bad ciphertext in ci_webhook_header returns False instead of crashing with 500.
+    bad_proj = Project(
+        id=uuid.uuid4(),
+        slug="bad-hook",
+        name="Bad Hook",
+        ci_webhook_url="https://ci.example.com/hook",
+        ci_webhook_header="not-valid-fernet",
+    )
+    keyed = settings_for_tests(secrets_encryption_key="valid-encryption-key-0123456789")
+    assert await _trigger_ci_webhook(bad_proj, settings=keyed) is False

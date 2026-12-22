@@ -69,6 +69,7 @@ from fleetforge.ingest.handlers import handle_up_message
 from fleetforge.presence import is_online
 from fleetforge.progress import has_already_arrived, latest_progress
 from fleetforge.retention import LOG_MAX_LINES_PER_DEVICE
+from fleetforge.surface_store import purge_device_surfaces
 from fleetforge.telemetry_store import TELEMETRY_NAME_RE, latest_metrics, read_series
 
 logger = logging.getLogger(__name__)
@@ -502,6 +503,8 @@ async def update_device(
                     fw_version=device.fw_version,
                 ),
             )
+            if "project" in changed:
+                await purge_device_surfaces(session, device_id)
             if "stay_awake" in changed or "project" in changed:
                 proj = await session.get(Project, device.project_id)
                 cfg_publish_args = (proj.secrets_rev if proj is not None else 0, device.stay_awake)
@@ -606,6 +609,7 @@ async def _decommission_device_impl(
         device.stay_awake = False
         device.is_dev = False
         device.group_id = None
+        await purge_device_surfaces(session, device_id)
 
         await emit(
             session,

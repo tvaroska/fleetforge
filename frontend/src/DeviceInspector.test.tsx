@@ -301,11 +301,48 @@ describe('DeviceInspector — Modes B (Dock), C (Compare), and D (Bulk / RMA)', 
       />,
     )
 
-    expect(screen.getByLabelText('Bulk cohort ring')).toBeInTheDocument()
+    expect(screen.getByTestId('bulk-cohort-controls')).toHaveTextContent('2. BUILDS')
+    expect(screen.queryByTestId('bulk-hold-staged')).not.toBeInTheDocument()
     await user.click(screen.getByTestId('rma-step1-btn'))
     expect(screen.getByTestId('rma-step2-confirm')).toBeInTheDocument()
     await user.click(screen.getByTestId('rma-confirm-btn'))
     expect(decomSpy).toHaveBeenCalledWith(board.device_id)
     expect(await screen.findByTestId('inspector-status')).toHaveTextContent('Decommissioned gh-node-01')
+  })
+
+  it('slices newest 16 sparkline samples, omits empty safe-mode parens, and resets state on device switch (FE-5)', async () => {
+    // Newest 16 samples (indices 4..19) are constant 100 -> flat bar, whereas oldest 4 were 0.
+    const samples = [0, 0, 0, 0, ...Array.from({ length: 16 }, () => 100)]
+    expect(renderAsciiSparkline(samples)).toBe('▄'.repeat(16))
+
+    const user = userEvent.setup()
+    const boardA = makeDevice({
+      device_id: 'aaaa00000001',
+      name: 'board-a',
+      safe_mode: true,
+      deploy: null,
+    })
+    const boardB = makeDevice({ device_id: 'bbbb00000002', name: 'board-b' })
+    vi.spyOn(api, 'deviceTelemetry').mockResolvedValue({
+      device_id: boardA.device_id,
+      name: 'free_heap',
+      samples: [{ at: '2026-11-20T12:00:00Z', value: 120000 }],
+    })
+
+    const { rerender } = render(<DeviceInspector device={boardA} now={NOW} />)
+    expect(screen.getByTestId('inspector-safe-mode-alert')).toHaveTextContent(
+      'halted on fallback partition.',
+    )
+    expect(screen.getByTestId('inspector-safe-mode-alert').textContent).not.toContain('()')
+
+    await user.click(screen.getByTestId('inspector-rollback-btn'))
+    expect(screen.getByTestId('inspector-rollback-confirm')).toBeInTheDocument()
+    await user.click(screen.getByTestId('load-telemetry-sparklines'))
+    expect(await screen.findByTestId('telemetry-sparkline-box')).toBeInTheDocument()
+
+    // Switching selected board clears armed rollback confirmation and stale sparkline.
+    rerender(<DeviceInspector device={boardB} now={NOW} />)
+    expect(screen.queryByTestId('inspector-rollback-confirm')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('telemetry-sparkline-box')).not.toBeInTheDocument()
   })
 })

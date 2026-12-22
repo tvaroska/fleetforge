@@ -16,7 +16,7 @@
 // `last_seen` changes (an `up/log` batch moves it): no new stream, no frame body read.
 
 import { useEffect, useRef, useState } from 'react'
-import { api, type DeviceGroupSummary, type Me } from './api'
+import { ApiError, api, type DeviceGroupSummary, type Me } from './api'
 import { buildInfo, type BuildInfo } from './buildInfo'
 import { BuildPipelineCard } from './BuildPipelineCard'
 import { ContinuousDeploymentCard } from './ContinuousDeploymentCard'
@@ -93,6 +93,7 @@ export function Dashboard({
   const artifacts = useArtifacts({ onSessionExpired: expire, project: projectParam })
   const profiles = useProfiles({ onSessionExpired: expire, hint: fleet.announceSeq })
   const [groups, setGroups] = useState<DeviceGroupSummary[]>([])
+  const [groupsSeq, setGroupsSeq] = useState(0)
 
   useEffect(() => {
     let active = true
@@ -104,16 +105,19 @@ export function Dashboard({
             setGroups(res.groups ?? [])
           }
         })
-        .catch(() => {
-          if (active) {
-            setGroups([])
+        .catch((err: unknown) => {
+          if (!active) return
+          if (err instanceof ApiError && err.isUnauthorized) {
+            expire()
+            return
           }
+          setGroups([])
         })
     }
     return () => {
       active = false
     }
-  }, [projectParam])
+  }, [projectParam, groupsSeq, expire])
   const [selected, setSelected] = useState<string | null>(null)
   const board = describeBoard(selected, fleet.devices, fleet.arrivals)
   const effective = board.kind === 'board' ? board.deviceId : null
@@ -229,6 +233,7 @@ export function Dashboard({
             setActiveProject(slug)
           }}
           onSessionExpired={expire}
+          onGroupsChanged={() => setGroupsSeq((n) => n + 1)}
           open={activeTab === 'access'}
           onToggleOpen={() => setActiveTab((curr) => (curr === 'access' ? 'fleet' : 'access'))}
           tabs={tabNav}
@@ -330,6 +335,7 @@ export function Dashboard({
         <UploadedBuilds
           artifacts={artifacts}
           projectSlug={activeProject}
+          groups={groups}
           onGoToFleet={() => setActiveTab('fleet')}
           onDeployed={fleet.refresh}
           onSessionExpired={expire}

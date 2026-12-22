@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from fleetforge.auth.enrollment import EnrollmentTokenStatus
 from fleetforge.db.models import ProjectRole
+from fleetforge.ingest.otel import validate_otel_headers_text
 from fleetforge.url_safety import validate_public_https_url
 
 USERNAME_PATTERN = r"^[a-z0-9][a-z0-9._-]{1,31}$"
@@ -175,6 +176,17 @@ def _normalize_outbound_url(v: str | None, field_name: str) -> str | None:
     return validate_public_https_url(stripped, field_name=field_name)
 
 
+def _normalize_ascii_header(v: str | None, field_name: str) -> str | None:
+    if v is None:
+        return None
+    stripped = v.strip()
+    if not stripped:
+        return None
+    if not stripped.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+        raise ValueError(f"{field_name} must be printable ASCII without control characters")
+    return stripped
+
+
 class ProjectCreate(BaseModel):
     """`POST /v1/projects`: create a new project."""
 
@@ -202,6 +214,16 @@ class ProjectCreate(BaseModel):
     def _validate_otel_endpoint(cls, v: str | None) -> str | None:
         return _normalize_outbound_url(v, "otel_endpoint")
 
+    @field_validator("ci_webhook_header")
+    @classmethod
+    def _validate_webhook_header(cls, v: str | None) -> str | None:
+        return _normalize_ascii_header(v, "ci_webhook_header")
+
+    @field_validator("otel_headers")
+    @classmethod
+    def _validate_otel_headers(cls, v: str | None) -> str | None:
+        return validate_otel_headers_text(v)
+
 
 class ProjectUpdate(BaseModel):
     """`PATCH /v1/projects/{slug}`: update display name, description, CD, or OTel settings."""
@@ -228,6 +250,16 @@ class ProjectUpdate(BaseModel):
     @classmethod
     def _validate_otel_endpoint(cls, v: str | None) -> str | None:
         return _normalize_outbound_url(v, "otel_endpoint")
+
+    @field_validator("ci_webhook_header")
+    @classmethod
+    def _validate_webhook_header(cls, v: str | None) -> str | None:
+        return _normalize_ascii_header(v, "ci_webhook_header")
+
+    @field_validator("otel_headers")
+    @classmethod
+    def _validate_otel_headers(cls, v: str | None) -> str | None:
+        return validate_otel_headers_text(v)
 
 
 class ProjectSummary(BaseModel):

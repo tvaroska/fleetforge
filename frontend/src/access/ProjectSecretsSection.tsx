@@ -21,6 +21,7 @@ export function ProjectSecretsSection({
   onSetPending,
   onSetSecretsState,
   onSetOtelEndpoint,
+  onGroupsChanged,
   onRefresh,
   onHandleError,
 }: {
@@ -41,6 +42,7 @@ export function ProjectSecretsSection({
   onSetPending: (pending: PendingConfirm | null) => void
   onSetSecretsState: (rev: number, items: ProjectSecretSummary[]) => void
   onSetOtelEndpoint: (endpoint: string) => void
+  onGroupsChanged?: () => void
   onRefresh: () => Promise<void>
   onHandleError: (err: unknown) => void
 }) {
@@ -130,6 +132,7 @@ export function ProjectSecretsSection({
       )
       setGroupName('')
       setGroupDesc('')
+      onGroupsChanged?.()
       await onRefresh()
     } catch (err) {
       onHandleError(err)
@@ -142,6 +145,7 @@ export function ProjectSecretsSection({
     onSetError(null)
     try {
       await api.deleteGroup(groupId)
+      onGroupsChanged?.()
       await onRefresh()
     } catch (err) {
       onHandleError(err)

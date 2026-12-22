@@ -20,11 +20,13 @@ from fleetforge.api.deps import get_sessionmaker, get_settings, require_admin
 from fleetforge.api.main import create_app
 from fleetforge.auth.tokens import ADMIN_TOKEN_PREFIX, issue_token
 from fleetforge.db.models import AdminToken, Device, Project
+from fleetforge.surface_kiosk import KIOSK_CSP, render_surface_kiosk_html
 from fleetforge.surface_store import MemorySurfaceStore, PostgresSurfaceStore, SurfaceStore
 from fleetforge.surfaces import (
     SurfaceActionDisallowedError,
     SurfaceNotFoundError,
     SurfaceReadOnlyError,
+    SurfaceRecord,
     SurfaceStaleGenerationError,
     SurfaceValidationError,
     compute_visual_etag,
@@ -232,15 +234,35 @@ async def test_surface_store_port_conformance(
         _sample_surface_dict(title="Desk v2", refresh_s=300, ui_readonly=True)
     )
 
-    assert await store.get_surface(DEV_ALPHA) is None
+    other_project_id = uuid.uuid4()
+
+    assert await store.get_surface(DEV_ALPHA, project_id=project_id) is None
     with pytest.raises(SurfaceNotFoundError):
-        await store.submit_action(device_id=DEV_ALPHA, idem_key="missing-1", gen=1, verb="refresh")
+        await store.submit_action(
+            device_id=DEV_ALPHA,
+            project_id=project_id,
+            idem_key="missing-1",
+            gen=1,
+            verb="refresh",
+        )
 
     r1 = await store.put_surface(
         device_id=DEV_ALPHA, project_id=project_id, document=doc1, updated_by="hermes"
     )
     assert r1.gen == 1 and r1.changed is True
     assert r1.etag == compute_visual_etag(doc1)
+
+    # FC-1: cross-project reads/writes/inbox/ack fail closed on mismatched `project_id`.
+    assert await store.get_surface(DEV_ALPHA, project_id=other_project_id) is None
+    with pytest.raises(SurfaceNotFoundError):
+        await store.submit_action(
+            device_id=DEV_ALPHA,
+            project_id=other_project_id,
+            idem_key="xproj-act",
+            gen=1,
+            verb="refresh",
+        )
+    assert await store.list_inbox(DEV_ALPHA, project_id=other_project_id) == []
 
     # Identical visual content with changed `refresh_s` MUST NOT bump `gen`.
     r1_same = await store.put_surface(
@@ -251,16 +273,27 @@ async def test_surface_store_port_conformance(
     # Disallowed target / verb rejected cleanly.
     with pytest.raises(SurfaceActionDisallowedError):
         await store.submit_action(
-            device_id=DEV_ALPHA, idem_key="bad-target", gen=1, verb="done", target="nope"
+            device_id=DEV_ALPHA,
+            project_id=project_id,
+            idem_key="bad-target",
+            gen=1,
+            verb="done",
+            target="nope",
         )
     with pytest.raises(SurfaceActionDisallowedError):
         await store.submit_action(
-            device_id=DEV_ALPHA, idem_key="bad-verb", gen=1, verb="ack", target="t001"
+            device_id=DEV_ALPHA,
+            project_id=project_id,
+            idem_key="bad-verb",
+            gen=1,
+            verb="ack",
+            target="t001",
         )
 
     # Valid action at gen=1 succeeds, then surface advances to gen=2.
     act1 = await store.submit_action(
         device_id=DEV_ALPHA,
+        project_id=project_id,
         idem_key="550e8400-e29b-41d4-a716-446655440001",
         gen=1,
         verb="done",
@@ -277,6 +310,7 @@ async def test_surface_store_port_conformance(
     # Retry across `gen` with already-seen `idem_key` MUST deduplicate before `gen` check!
     retry = await store.submit_action(
         device_id=DEV_ALPHA,
+        project_id=project_id,
         idem_key="550e8400-e29b-41d4-a716-446655440001",
         gen=1,
         verb="done",
@@ -288,6 +322,7 @@ async def test_surface_store_port_conformance(
     with pytest.raises(SurfaceStaleGenerationError) as stale_exc:
         await store.submit_action(
             device_id=DEV_ALPHA,
+            project_id=project_id,
             idem_key="550e8400-e29b-41d4-a716-446655440002",
             gen=1,
             verb="done",
@@ -296,12 +331,28 @@ async def test_surface_store_port_conformance(
     assert stale_exc.value.current_gen == 2 and stale_exc.value.current_etag == r2.etag
 
     # Inbox lists pending action; ack clears pending and is idempotent.
-    pending = await store.list_inbox(DEV_ALPHA)
+    pending = await store.list_inbox(DEV_ALPHA, project_id=project_id)
     assert [a.id for a in pending] == [act1.action.id]
-    assert await store.ack_actions(DEV_ALPHA, [act1.action.id], acked_by="hermes") == 1
-    assert await store.ack_actions(DEV_ALPHA, [act1.action.id], acked_by="hermes") == 0
-    assert await store.list_inbox(DEV_ALPHA) == []
-    assert len(await store.list_inbox(DEV_ALPHA, include_acked=True)) == 1
+    assert (
+        await store.ack_actions(
+            DEV_ALPHA, [act1.action.id], project_id=other_project_id, acked_by="rogue"
+        )
+        == 0
+    )
+    assert (
+        await store.ack_actions(
+            DEV_ALPHA, [act1.action.id], project_id=project_id, acked_by="hermes"
+        )
+        == 1
+    )
+    assert (
+        await store.ack_actions(
+            DEV_ALPHA, [act1.action.id], project_id=project_id, acked_by="hermes"
+        )
+        == 0
+    )
+    assert await store.list_inbox(DEV_ALPHA, project_id=project_id) == []
+    assert len(await store.list_inbox(DEV_ALPHA, project_id=project_id, include_acked=True)) == 1
 
     # Switching `ui_readonly=True` bumps `gen`, rejects NEW actions, but still deduplicates
     # retries of previously committed `idem_key`s (`surface_idem` before `ui_readonly`).
@@ -311,6 +362,7 @@ async def test_surface_store_port_conformance(
     assert r3.gen == 3 and r3.changed is True
     retry_after_ro = await store.submit_action(
         device_id=DEV_ALPHA,
+        project_id=project_id,
         idem_key="550e8400-e29b-41d4-a716-446655440001",
         gen=1,
         verb="done",
@@ -318,12 +370,19 @@ async def test_surface_store_port_conformance(
     )
     assert retry_after_ro.deduplicated is True and retry_after_ro.action.id == act1.action.id
     with pytest.raises(SurfaceReadOnlyError):
-        await store.submit_action(device_id=DEV_ALPHA, idem_key="ro-attempt", gen=3, verb="refresh")
+        await store.submit_action(
+            device_id=DEV_ALPHA,
+            project_id=project_id,
+            idem_key="ro-attempt",
+            gen=3,
+            verb="refresh",
+        )
 
     # Both Adapters enforce finite JSON `params` without NUL bytes and isolate returned copies.
     with pytest.raises(SurfaceValidationError):
         await store.submit_action(
             device_id=DEV_ALPHA,
+            project_id=project_id,
             idem_key="bad-nan",
             gen=3,
             verb="refresh",
@@ -332,6 +391,7 @@ async def test_surface_store_port_conformance(
     with pytest.raises(SurfaceValidationError):
         await store.submit_action(
             device_id=DEV_ALPHA,
+            project_id=project_id,
             idem_key="bad-nul",
             gen=3,
             verb="refresh",
@@ -339,8 +399,13 @@ async def test_surface_store_port_conformance(
         )
     if act1.action.params is not None:
         act1.action.params["mutated"] = True
-    refetched = await store.list_inbox(DEV_ALPHA, include_acked=True)
+    refetched = await store.list_inbox(DEV_ALPHA, project_id=project_id, include_acked=True)
     assert refetched[0].params == {"done": True}
+
+    # FC-1: `put_surface` under a new `project_id` purges prior project actions/idem and resets `gen=1`.
+    await store.purge_device(DEV_ALPHA)
+    assert await store.get_surface(DEV_ALPHA, project_id=project_id) is None
+    assert await store.list_inbox(DEV_ALPHA, project_id=project_id, include_acked=True) == []
 
 
 @pytest.mark.integration
@@ -763,3 +828,222 @@ async def test_surfaces_disabled_requires_zero_surface_tables_for_core_ota(
             await no_surf_engine.dispose()
     finally:
         await drop_database(db_name)
+
+
+@pytest.mark.unit
+def test_surface_kiosk_html_escapes_xss_and_renders_sparkline_offline() -> None:
+    """FC-10: pure offline unit proof that `render_surface_kiosk_html` escapes every field."""
+    doc = validate_surface_document(
+        {
+            "v": 1,
+            "title": '<script>alert("t")</script>',
+            "subtitle": '"><img src=x onerror=alert(1)>',
+            "refresh_s": 60,
+            "ui_readonly": True,
+            "blocks": [
+                {
+                    "kind": "row",
+                    "id": "r1",
+                    "label": "<b>Row & \"'</b>",
+                    "meta": "<svg/onload=1>",
+                    "checked": True,
+                    "verbs": ["done"],
+                },
+                {
+                    "kind": "metric",
+                    "id": "m1",
+                    "label": "CPU <100%",
+                    "value": "<script>v</script>",
+                    "meta": '"quoted"',
+                    "spark": [10, 25, 18, 40],
+                },
+                {
+                    "kind": "card",
+                    "id": "c1",
+                    "label": "<iframe src=evil>",
+                    "value": "A & B < C",
+                    "verbs": ["ack"],
+                },
+            ],
+        }
+    )
+    now_ts = dt.datetime.now(dt.UTC)
+    record = SurfaceRecord(
+        device_id=DEV_ALPHA,
+        project_id=uuid.uuid4(),
+        document=doc,
+        gen=7,
+        etag="a" * 64,
+        source_protocol="micro_v1",
+        created_at=now_ts,
+        updated_at=now_ts,
+        updated_by="ops",
+    )
+    html_out = render_surface_kiosk_html(record)
+    assert "<script>" not in html_out
+    assert "<img src=x" not in html_out
+    assert "<svg/onload" not in html_out
+    assert "<iframe" not in html_out
+    assert "&lt;script&gt;alert(&quot;t&quot;)&lt;/script&gt;" in html_out
+    assert "&lt;b&gt;Row &amp; &quot;&#x27;&lt;/b&gt;" in html_out
+    assert "&lt;iframe src=evil&gt;" in html_out
+    assert "<polyline" in html_out
+    assert "READ-ONLY" in html_out
+    assert "default-src 'none'" in KIOSK_CSP
+
+
+@pytest.mark.unit
+async def test_memory_surface_store_enforces_project_isolation_offline() -> None:
+    """FC-1: pure offline unit proof that `MemorySurfaceStore` scopes reads/actions/inbox/ack by `project_id`."""
+    store = MemorySurfaceStore()
+    proj_a = uuid.uuid4()
+    proj_b = uuid.uuid4()
+    doc = validate_surface_document(_sample_surface_dict(title="Alpha Only"))
+    await store.put_surface(device_id=DEV_ALPHA, project_id=proj_a, document=doc, updated_by="ops")
+    act = await store.submit_action(
+        device_id=DEV_ALPHA,
+        project_id=proj_a,
+        idem_key="mem-iso-1",
+        gen=1,
+        verb="done",
+        target="t001",
+    )
+
+    assert await store.get_surface(DEV_ALPHA, project_id=proj_a) is not None
+    assert await store.get_surface(DEV_ALPHA, project_id=proj_b) is None
+    with pytest.raises(SurfaceNotFoundError):
+        await store.submit_action(
+            device_id=DEV_ALPHA, project_id=proj_b, idem_key="mem-iso-2", gen=1, verb="refresh"
+        )
+    assert await store.list_inbox(DEV_ALPHA, project_id=proj_b) == []
+    assert await store.ack_actions(DEV_ALPHA, [act.action.id], project_id=proj_b) == 0
+    assert await store.ack_actions(DEV_ALPHA, [act.action.id], project_id=proj_a) == 1
+
+
+@pytest.mark.integration
+async def test_surfaces_purged_on_project_transfer_decommission_and_deep_json_422(
+    engine: AsyncEngine,
+    clean_tables: None,
+) -> None:
+    """FC-1, FC-2, FC-4: transfer/decommission purges surfaces; ui:write denied /v1/projects; deep JSON returns 422."""
+    seeded = await _seed_projects_and_devices(engine)
+    app = _surfaces_app(engine)
+
+    async with client_for(app, base_url="https://testserver") as client:
+        # FC-2: `ui:write`-only token cannot list `/v1/projects`.
+        r_proj_denied = await client.get("/v1/projects", headers=seeded["ui_alpha"])
+        assert r_proj_denied.status_code == 403
+
+        # FC-4: deeply nested JSON on PUT /surface returns 422, not 500 RecursionError.
+        deep_json = ("[" * 10000) + ("]" * 10000)
+        r_deep = await client.put(
+            f"/v1/devices/{DEV_ALPHA}/surface",
+            headers={**seeded["ui_alpha"], "Content-Type": "application/json"},
+            content=deep_json.encode("utf-8"),
+        )
+        assert r_deep.status_code == 422
+
+        # Seed surface + pending action in project alpha.
+        r_put = await client.put(
+            f"/v1/devices/{DEV_ALPHA}/surface",
+            headers=seeded["ui_alpha"],
+            json=_sample_surface_dict(title="Alpha Secret Surface"),
+        )
+        assert r_put.status_code == 200
+        r_act = await client.post(
+            f"/v1/devices/{DEV_ALPHA}/surface/actions",
+            headers=_basic_header(DEV_ALPHA, DEV_PW),
+            json={"idem_key": "xfer-idem-1", "gen": 1, "verb": "done", "target": "t001"},
+        )
+        assert r_act.status_code == 201
+
+        # FC-1: cross-project device transfer purges alpha surface, kiosk view, and inbox.
+        admin_tok = await login_admin(app, TEST_PASSWORD)
+        admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+        r_move = await client.patch(
+            f"/v1/devices/{DEV_ALPHA}",
+            headers=admin_hdr,
+            json={"project": "beta"},
+        )
+        assert r_move.status_code == 200, r_move.text
+
+        assert (
+            await client.get(
+                f"/v1/devices/{DEV_ALPHA}/surface", headers=_basic_header(DEV_ALPHA, DEV_PW)
+            )
+        ).status_code == 404
+        assert (
+            await client.get(f"/v1/devices/{DEV_ALPHA}/surface/view", headers=admin_hdr)
+        ).status_code == 404
+        r_inbox_after_move = await client.get(
+            f"/v1/devices/{DEV_ALPHA}/surface/inbox?include_acked=true", headers=admin_hdr
+        )
+        assert r_inbox_after_move.status_code == 200
+        assert r_inbox_after_move.json()["actions"] == []
+
+        # Seed new surface in beta, then decommission the device -> purged immediately.
+        r_put_beta = await client.put(
+            f"/v1/devices/{DEV_ALPHA}/surface",
+            headers=admin_hdr,
+            json=_sample_surface_dict(title="Beta Surface"),
+        )
+        assert r_put_beta.status_code == 200
+        assert r_put_beta.json()["gen"] == 1
+        r_del = await client.delete(f"/v1/devices/{DEV_ALPHA}", headers=admin_hdr)
+        assert r_del.status_code == 204, r_del.text
+
+        async with async_sessionmaker(engine, expire_on_commit=False)() as s:
+            surf_cnt = await s.scalar(
+                text("SELECT count(*) FROM device_surfaces WHERE device_id = :d"),
+                {"d": DEV_ALPHA},
+            )
+            act_cnt = await s.scalar(
+                text("SELECT count(*) FROM surface_actions WHERE device_id = :d"),
+                {"d": DEV_ALPHA},
+            )
+            idem_cnt = await s.scalar(
+                text("SELECT count(*) FROM surface_idem WHERE device_id = :d"),
+                {"d": DEV_ALPHA},
+            )
+        assert (surf_cnt, act_cnt, idem_cnt) == (0, 0, 0)
+
+        # FC-1: cross-project / post-decommission re-enrollment via `enroll_device` purges surfaces too.
+        from fleetforge.registry import enroll_device
+
+        sm = async_sessionmaker(engine, expire_on_commit=False)
+        pg_store = PostgresSurfaceStore(sm)
+        alpha_proj_id = seeded["alpha_id"]
+        beta_proj_id = seeded["beta_id"]
+        await pg_store.put_surface(
+            device_id=DEV_ALPHA,
+            project_id=beta_proj_id,
+            document=validate_surface_document(_sample_surface_dict(title="Stale Beta")),
+            updated_by="ops",
+        )
+        await pg_store.submit_action(
+            device_id=DEV_ALPHA,
+            project_id=beta_proj_id,
+            idem_key="reenroll-idem-1",
+            gen=1,
+            verb="refresh",
+        )
+        async with sm() as s:
+            await enroll_device(
+                s,
+                device_id=DEV_ALPHA,
+                group_id=None,
+                identity={
+                    "platform_type": "esp32s3",
+                    "link_type": "wifi",
+                    "power_class": "always_on",
+                    "fw_version": "2.0.0",
+                },
+                enrolled_at=dt.datetime.now(dt.UTC),
+                project_id=alpha_proj_id,
+            )
+            await s.commit()
+        assert await pg_store.get_surface(DEV_ALPHA, project_id=beta_proj_id) is None
+        assert await pg_store.get_surface(DEV_ALPHA, project_id=alpha_proj_id) is None
+        assert (
+            await pg_store.list_inbox(DEV_ALPHA, project_id=beta_proj_id, include_acked=True) == []
+        )

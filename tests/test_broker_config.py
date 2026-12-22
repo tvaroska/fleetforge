@@ -22,6 +22,7 @@ project and `just stack-check` is the real syntax gate. These checks stay coarse
 
 import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -352,3 +353,40 @@ class TestComposeWiring:
 
     def test_the_acl_is_mounted_read_only(self) -> None:
         assert "./mosquitto/acl:/mosquitto/config/acl:ro" in COMPOSE.read_text()
+
+    def test_configure_sh_redacts_passwords_on_dynsec_failure(self, tmp_path: Path) -> None:
+        """FC-12: failing `mosquitto_ctrl` logs command + username only, never broker passwords."""
+        assert "dynsec $*" not in _code(CONFIGURE)
+        stub_bin = tmp_path / "bin"
+        stub_bin.mkdir()
+        stub = stub_bin / "mosquitto_ctrl"
+        stub.write_text("#!/bin/sh\necho 'simulated failure' >&2\nexit 1\n", encoding="utf-8")
+        stub.chmod(0o755)
+
+        secret_admin = "SUPER_SECRET_ADMIN_PW_999"
+        secret_ingestor = "SUPER_SECRET_INGESTOR_PW_888"
+        secret_commander = "SUPER_SECRET_COMMANDER_PW_777"
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+            "MOSQUITTO_HOST": "127.0.0.1",
+            "MOSQUITTO_PORT": "1883",
+            "MOSQUITTO_ADMIN_USERNAME": "ff-admin",
+            "MOSQUITTO_ADMIN_PASSWORD": secret_admin,
+            "MOSQUITTO_INGESTOR_USERNAME": "ff-ingestor",
+            "MOSQUITTO_INGESTOR_PASSWORD": secret_ingestor,
+            "MOSQUITTO_COMMANDER_USERNAME": "ff-commander",
+            "MOSQUITTO_COMMANDER_PASSWORD": secret_commander,
+        }
+        proc = subprocess.run(  # noqa: S603
+            ["/bin/sh", str(CONFIGURE)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        combined = proc.stdout + proc.stderr
+        assert proc.returncode != 0
+        assert secret_admin not in combined
+        assert secret_ingestor not in combined
+        assert secret_commander not in combined

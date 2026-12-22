@@ -2,7 +2,7 @@
 // Unifies Triage & Bench, RULE E301 Dock sync, side-by-side Compare/Diff, and Bulk/RMA
 // workflows in a sticky right-hand drawer with zero automatic mount `fetch` calls.
 
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import {
   ApiError,
   api,
@@ -95,9 +95,6 @@ export function DeviceInspector({
     null,
   )
 
-  const [holdAtStaged, setHoldAtStaged] = useState(true)
-  const [leapfrogParent, setLeapfrogParent] = useState(true)
-  const [targetGroupId, setTargetGroupId] = useState('')
   const [confirmingRma, setConfirmingRma] = useState(false)
 
   const effectiveDevice: DeviceSummary | null =
@@ -108,6 +105,15 @@ export function DeviceInspector({
         : devices.length === 1
           ? (devices[0] ?? null)
           : null
+
+  const activeDeviceId = effectiveDevice?.device_id ?? null
+  useEffect(() => {
+    setConfirmingRollback(false)
+    setConfirmingRma(false)
+    setSparklineText(null)
+    setSparklineSummary(null)
+    setDockReceipt(null)
+  }, [activeDeviceId])
 
   function notifyUpdated() {
     onUpdated?.()
@@ -439,13 +445,7 @@ export function DeviceInspector({
           groups={groups}
           effectiveDevice={effectiveDevice}
           busy={busy}
-          holdAtStaged={holdAtStaged}
-          leapfrogParent={leapfrogParent}
-          targetGroupId={targetGroupId}
           confirmingRma={confirmingRma}
-          onSetHoldAtStaged={setHoldAtStaged}
-          onSetLeapfrogParent={setLeapfrogParent}
-          onSetTargetGroupId={setTargetGroupId}
           onSetConfirmingRma={setConfirmingRma}
           onConfirmRmaDecommission={() => void handleConfirmRmaDecommission()}
         />

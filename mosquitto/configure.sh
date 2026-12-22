@@ -63,7 +63,7 @@ ctrl() {
   esac
   if [ "$rc" -ne 0 ] || [ -n "$out" ]; then
     [ -n "$out" ] && printf '%s\n' "$out" >&2
-    echo "configure: FAILED (rc=$rc): dynsec $*" >&2
+    echo "configure: FAILED (rc=$rc): dynsec $1 ${2:-}" >&2
     exit 1
   fi
   echo "configure: dynsec $1 ${2:-}"

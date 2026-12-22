@@ -124,11 +124,11 @@ async def enroll(
     """
     key = client_key(request)
 
-    # Before any parsing and any hashing: an unauthenticated argon2 endpoint on the
-    # public internet is free CPU for an attacker otherwise. Only failures are
-    # counted, so 25 boards behind one NAT rebooting together cannot lock themselves
-    # out (`auth/ratelimit.py`).
-    if not limiter.allow(key):
+    # Atomically reserve a rate-limit slot before any parsing or Argon2 work so concurrent
+    # invalid bursts cannot bypass the cap while hashing is in flight (`FC-8`). Released on
+    # successful enrollment so fleets behind one NAT rebooting together never lock out.
+    reservation = limiter.acquire(key)
+    if reservation is None:
         retry_after = limiter.retry_after(key)
         logger.warning("enrollment rate-limited for %s", key)
         raise HTTPException(
@@ -140,7 +140,6 @@ async def enroll(
     device_id = body.device_id
     parts = parse_token(body.token, ENROLLMENT_TOKEN_PREFIX)
     if parts is None:
-        limiter.record_failure(key)
         logger.info("enrollment rejected for %s: no usable ffe_ token presented", device_id)
         raise INVALID_TOKEN
 
@@ -153,13 +152,11 @@ async def enroll(
         if row is None:
             # Burn a verification so an unknown id costs about what a wrong secret does.
             await dummy_verify()
-            limiter.record_failure(key)
             logger.info("enrollment rejected: unknown token id %s", parts.token_id)
             raise INVALID_TOKEN
 
         # THE ORDER THAT MATTERS: the secret is verified before anything can burn.
         if not await averify_secret(parts.secret, row.secret_hash):
-            limiter.record_failure(key)
             logger.info("enrollment rejected: bad secret for token %s", parts.token_id)
             raise INVALID_TOKEN
 
@@ -181,6 +178,22 @@ async def enroll(
                 row.project_id,
             )
             raise CROSS_PROJECT_ENROLL
+
+        if body.parent_device_id is not None:
+            parent = await session.get(Device, body.parent_device_id)
+            if (
+                parent is None
+                or parent.decommissioned_at is not None
+                or parent.project_id != row.project_id
+                or parent.device_id == device_id
+            ):
+                logger.info(
+                    "enrollment refused for %s: invalid parent device %s for project %s",
+                    device_id,
+                    body.parent_device_id,
+                    row.project_id,
+                )
+                raise UNKNOWN_PARENT
 
         try:
             device = await enroll_device(
@@ -238,7 +251,6 @@ async def enroll(
             if retry is None:
                 # The device row must NOT survive a refused enrollment.
                 await session.rollback()
-                limiter.record_failure(key)
                 logger.info(
                     "enrollment refused for %s: token %s is used, revoked or expired",
                     device_id,
@@ -267,6 +279,8 @@ async def enroll(
             ),
         )
         await session.commit()
+
+    limiter.release(key, reservation)
 
     # Committed. Only now does a broker credential get created — see docstring (4).
     try:

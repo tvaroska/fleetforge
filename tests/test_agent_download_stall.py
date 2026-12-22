@@ -309,6 +309,7 @@ typedef int esp_err_t;
 #define OTA_RESOLVED_URL_MAX 256
 #define OTA_READBACK_CHUNK 4096
 #define OTA_HTTP_TIMEOUT_MS 20000
+#define OTA_STALL_MS 60000
 #define OTA_HTTP_RX_BUFFER 4096
 #define OTA_HTTP_TX_BUFFER 2048
 #define OTA_MAX_RETRIES 3
@@ -372,6 +373,12 @@ static bool g_completed = false;
 static uint8_t g_expected_digest[32];
 
 static bool cancel_requested(void) {{ return false; }}
+static int64_t g_now_us = 0;
+static int64_t g_stall_step_us = 0;
+static int64_t esp_timer_get_time(void) {{
+    g_now_us += g_stall_step_us;
+    return g_now_us;
+}}
 static void vTaskDelay(uint32_t ticks) {{ (void)ticks; }}
 static void report_cancelled(const ff_ota_cmd_t *c) {{ (void)c; }}
 static void fail(const ff_ota_cmd_t *c, const char *d) {{
@@ -583,3 +590,172 @@ int run_cargo_200_case(const uint8_t *src, size_t len, const uint8_t digest[32],
     assert completed.value == 1
     assert written == len(payload)
     assert out_buf.raw == payload
+
+
+def test_cargo_ota_enforces_stall_timeout_and_in_loop_size_cap(tmp_path: Path) -> None:
+    """FE-9: `run_cargo_ota` fails with `download stalled` and refuses oversize streams before writing."""
+    gcc = shutil.which("gcc")
+    assert gcc is not None, "gcc is required for host cargo tests"
+    _, fn_hex = find_c_function("hex_encode")
+    _, fn_cargo = find_c_function("run_cargo_ota")
+
+    harness_c = f"""
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define OTA_RESOLVED_URL_MAX 128
+#define OTA_READBACK_CHUNK 64
+#define OTA_HTTP_TIMEOUT_MS 20000
+#define OTA_STALL_MS 60000
+#define OTA_HTTP_RX_BUFFER 64
+#define OTA_HTTP_TX_BUFFER 64
+#define OTA_MAX_RETRIES 3
+#define OTA_RETRY_BASE_MS 10
+#define HTTP_METHOD_GET 0
+#define FF_STATUS_DOWNLOADING 1
+#define FF_STATUS_VERIFYING 2
+#define FF_STATUS_STAGED 3
+#define FF_STATUS_APPLYING 4
+#define FF_STATUS_PCT_NONE -1
+#define pdMS_TO_TICKS(ms) (ms)
+
+typedef struct {{
+    char cmd_id[64]; char url[128]; char sha256[65]; char sig[160];
+    char type[32]; char version[32]; uint32_t size;
+}} ff_ota_cmd_t;
+typedef esp_err_t (*ff_cargo_write_fn_t)(size_t, const uint8_t *, size_t, void *);
+typedef esp_err_t (*ff_cargo_finish_fn_t)(size_t, const char *, const char *, void *);
+typedef struct {{
+    char type[32]; ff_cargo_write_fn_t write_cb; ff_cargo_finish_fn_t finish_cb; void *ctx;
+}} ff_cargo_handler_t;
+typedef struct {{
+    const char *url; int method; void *crt_bundle_attach; int timeout_ms;
+    bool keep_alive_enable; int buffer_size; int buffer_size_tx;
+}} esp_http_client_config_t;
+typedef struct {{ int dummy; }} mock_http_t;
+typedef mock_http_t *esp_http_client_handle_t;
+typedef struct {{ int dummy; }} mbedtls_sha256_context;
+
+static void *esp_crt_bundle_attach = NULL;
+static mock_http_t g_client;
+static int g_mode = 0; /* 0=stall, 1=oversize */
+static int64_t g_clock_us = 0;
+static size_t g_bytes_written = 0;
+static char g_last_fail[64];
+
+static int64_t esp_timer_get_time(void) {{ return g_clock_us; }}
+static bool cancel_requested(void) {{ return false; }}
+static void vTaskDelay(uint32_t ms) {{ (void)ms; }}
+static void report_cancelled(const ff_ota_cmd_t *c) {{ (void)c; }}
+static void fail(const ff_ota_cmd_t *c, const char *d) {{
+    (void)c; snprintf(g_last_fail, sizeof(g_last_fail), "%s", d ? d : "");
+}}
+static void ff_mqtt_publish_status(const char *a, int b, int c, const char *d) {{
+    (void)a; (void)b; (void)c; (void)d;
+}}
+static void ff_mqtt_complete_cargo(const char *a, const char *b, const char *c) {{
+    (void)a; (void)b; (void)c;
+}}
+static esp_err_t resolve_artifact_url(const char *u, char *o) {{
+    snprintf(o, OTA_RESOLVED_URL_MAX, "%s", u); return ESP_OK;
+}}
+static esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *c) {{ (void)c; return &g_client; }}
+static esp_err_t esp_http_client_open(esp_http_client_handle_t c, int l) {{ (void)c; (void)l; return ESP_OK; }}
+static int64_t esp_http_client_fetch_headers(esp_http_client_handle_t c) {{ (void)c; return 128; }}
+static int esp_http_client_get_status_code(esp_http_client_handle_t c) {{ (void)c; return 200; }}
+static esp_err_t esp_http_client_set_header(esp_http_client_handle_t c, const char *k, const char *v) {{
+    (void)c; (void)k; (void)v; return ESP_OK;
+}}
+static esp_err_t esp_http_client_close(esp_http_client_handle_t c) {{ (void)c; return ESP_OK; }}
+static esp_err_t esp_http_client_cleanup(esp_http_client_handle_t c) {{ (void)c; return ESP_OK; }}
+static bool esp_http_client_is_complete_data_received(esp_http_client_handle_t c) {{ (void)c; return false; }}
+static int esp_http_client_read(esp_http_client_handle_t c, char *b, int len) {{
+    (void)c;
+    if (g_mode == 0) {{
+        g_clock_us += 65000000LL;
+        return -1;
+    }}
+    memset(b, 0x41, (size_t)len);
+    return len; /* 64 bytes per chunk; cmd.size is 32 */
+}}
+static void mbedtls_sha256_init(mbedtls_sha256_context *c) {{ c->dummy = 0; }}
+static int mbedtls_sha256_starts(mbedtls_sha256_context *c, int i) {{ (void)c; (void)i; return 0; }}
+static int mbedtls_sha256_update(mbedtls_sha256_context *c, const uint8_t *d, size_t l) {{ (void)c; (void)d; (void)l; return 0; }}
+static int mbedtls_sha256_finish(mbedtls_sha256_context *c, uint8_t o[32]) {{ (void)c; memset(o, 0, 32); return 0; }}
+static void mbedtls_sha256_free(mbedtls_sha256_context *c) {{ (void)c; }}
+static bool verify_artifact_signature(const uint8_t d[32], const char *s, const char **o) {{ (void)d; (void)s; (void)o; return true; }}
+static esp_err_t write_cb(size_t off, const uint8_t *d, size_t l, void *ctx) {{
+    (void)off; (void)d; (void)ctx; g_bytes_written += l; return ESP_OK;
+}}
+static esp_err_t finish_cb(size_t t, const char *s, const char *v, void *ctx) {{
+    (void)t; (void)s; (void)v; (void)ctx; return ESP_OK;
+}}
+static ff_cargo_handler_t g_handler = {{ "mcu_fw", write_cb, finish_cb, NULL }};
+static const ff_cargo_handler_t *find_cargo_handler(const char *t) {{ (void)t; return &g_handler; }}
+
+{fn_hex}
+{fn_cargo}
+
+int run_case(int mode, uint32_t declared_size, char *fail_out, size_t cap, size_t *written_out) {{
+    g_mode = mode;
+    g_clock_us = 1000000LL;
+    g_bytes_written = 0;
+    g_last_fail[0] = '\\0';
+    ff_ota_cmd_t cmd = {{0}};
+    snprintf(cmd.cmd_id, sizeof(cmd.cmd_id), "c1");
+    snprintf(cmd.url, sizeof(cmd.url), "https://e.test/x");
+    snprintf(cmd.type, sizeof(cmd.type), "mcu_fw");
+    snprintf(cmd.version, sizeof(cmd.version), "1.0");
+    cmd.size = declared_size;
+    run_cargo_ota(&cmd);
+    snprintf(fail_out, cap, "%s", g_last_fail);
+    *written_out = g_bytes_written;
+    return 0;
+}}
+"""
+    so_path = tmp_path / "libff_cargo_guard.so"
+    proc = subprocess.run(  # noqa: S603
+        [
+            gcc,
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-shared",
+            "-fPIC",
+            "-x",
+            "c",
+            "-",
+            "-o",
+            str(so_path),
+        ],
+        input=harness_c.encode("utf-8"),
+        capture_output=True,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    lib = ctypes.CDLL(str(so_path))
+    lib.run_case.argtypes = [
+        ctypes.c_int,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.run_case.restype = ctypes.c_int
+
+    fail_buf = ctypes.create_string_buffer(64)
+    written = ctypes.c_size_t(0)
+    lib.run_case(0, 128, fail_buf, 64, ctypes.byref(written))
+    assert fail_buf.value == b"download stalled"
+    assert written.value == 0
+
+    lib.run_case(1, 32, fail_buf, 64, ctypes.byref(written))
+    assert fail_buf.value == b"size mismatch"
+    assert written.value == 0, "oversize chunk must be refused before invoking cargo write_cb"

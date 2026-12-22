@@ -223,11 +223,13 @@ bool ms_parse_string(ms_cur_t *c, char *dst, size_t dst_cap, bool *was_truncated
         case '"':  out_ch = (uint8_t)'"'; break;
         case '\\': out_ch = (uint8_t)'\\'; break;
         case '/':  out_ch = (uint8_t)'/'; break;
-        case 'b':  out_ch = (uint8_t)'\b'; break;
-        case 'f':  out_ch = (uint8_t)'\f'; break;
-        case 'n':  out_ch = (uint8_t)'\n'; break;
-        case 'r':  out_ch = (uint8_t)'\r'; break;
-        case 't':  out_ch = (uint8_t)'\t'; break;
+        case 'b':
+        case 'f':
+        case 'n':
+        case 'r':
+        case 't':
+            c->err = MS_PARSE_ERR_CONTROL_ESCAPE;
+            return false;
         default:
             c->err = MS_PARSE_ERR_SYNTAX;
             return false;

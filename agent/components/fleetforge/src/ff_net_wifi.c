@@ -113,10 +113,21 @@ static void dhcp_watchdog_disarm(void)
     }
 }
 
+static void init_wifi_radio_posture(void)
+{
+    if (esp_wifi_get_max_tx_power(&s_default_qdbm) != ESP_OK) {
+        s_default_qdbm = 80;
+        ESP_LOGW(TAG, "cannot read the phy's tx power; assuming 20 dBm for the retry ladder");
+    }
+    ESP_LOGI(TAG, "tx power at start: %d.%02d dBm", s_default_qdbm / 4,
+             (s_default_qdbm % 4) * 25);
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MAX_MODEM));
+}
+
 static void on_retry_timeout(void *arg)
 {
     (void)arg;
-    if (s_have_ip || s_retry_action == RETRY_NONE) {
+    if (s_venue_offline || s_have_ip || s_retry_action == RETRY_NONE) {
         return;
     }
     (void)esp_event_post(WIFI_EVENT, FF_WIFI_EVENT_RETRY, NULL, 0, 0);
@@ -124,6 +135,9 @@ static void on_retry_timeout(void *arg)
 
 static void retry_timer_arm(retry_action_t action, int delay_ms)
 {
+    if (s_venue_offline) {
+        return;
+    }
     s_retry_action = action;
     if (s_retry_timer != NULL) {
         esp_timer_stop(s_retry_timer);
@@ -197,26 +211,53 @@ esp_err_t ff_net_wifi_save_nvs(const char *ssid, const char *passphrase)
     if (err != ESP_OK) {
         return err;
     }
-    for (int i = FF_NET_NVS_MAX - 1; i > 0; i--) {
-        char src_ssid[16], src_sec[16], dst_ssid[16], dst_sec[16];
-        snprintf(src_ssid, sizeof(src_ssid), "ssid_%d", i - 1);
-        snprintf(src_sec, sizeof(src_sec), "psk_%d", i - 1);
-        snprintf(dst_ssid, sizeof(dst_ssid), "ssid_%d", i);
-        snprintf(dst_sec, sizeof(dst_sec), "psk_%d", i);
-        char ssid_buf[sizeof(s_nets[0].ssid)] = {0};
-        char sec_buf[sizeof(s_nets[0].psk)] = {0};
-        size_t ssid_len = sizeof(ssid_buf);
-        size_t sec_len = sizeof(sec_buf);
-        if (nvs_get_str(h, src_ssid, ssid_buf, &ssid_len) == ESP_OK &&
-            strcmp(ssid_buf, ssid) != 0) {
-            (void)nvs_get_str(h, src_sec, sec_buf, &sec_len);
-            (void)nvs_set_str(h, dst_ssid, ssid_buf);
-            (void)nvs_set_str(h, dst_sec, sec_buf);
+
+    ff_cfg_net_t entries[FF_NET_NVS_MAX];
+    memset(entries, 0, sizeof(entries));
+    strlcpy(entries[0].ssid, ssid, sizeof(entries[0].ssid));
+    strlcpy(entries[0].psk, passphrase, sizeof(entries[0].psk));
+    unsigned int count = 1;
+    char k_ssid[20];
+    char k_sec[20];
+
+    for (unsigned int i = 0; i < (unsigned int)FF_NET_NVS_MAX && count < (unsigned int)FF_NET_NVS_MAX;
+         i++) {
+        snprintf(k_ssid, sizeof(k_ssid), "ssid_%u", i);
+        snprintf(k_sec, sizeof(k_sec), "psk_%u", i);
+        memset(&entries[count], 0, sizeof(entries[count]));
+        size_t ssid_len = sizeof(entries[count].ssid);
+        if (nvs_get_str(h, k_ssid, entries[count].ssid, &ssid_len) != ESP_OK ||
+            entries[count].ssid[0] == '\0') {
+            continue;
+        }
+        bool dup = false;
+        for (unsigned int j = 0; j < count; j++) {
+            if (strcmp(entries[j].ssid, entries[count].ssid) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        size_t sec_len = sizeof(entries[count].psk);
+        (void)nvs_get_str(h, k_sec, entries[count].psk, &sec_len);
+        count++;
+    }
+
+    for (unsigned int i = 0; i < count && err == ESP_OK; i++) {
+        snprintf(k_ssid, sizeof(k_ssid), "ssid_%u", i);
+        snprintf(k_sec, sizeof(k_sec), "psk_%u", i);
+        err = nvs_set_str(h, k_ssid, entries[i].ssid);
+        if (err == ESP_OK) {
+            err = nvs_set_str(h, k_sec, entries[i].psk);
         }
     }
-    err = nvs_set_str(h, "ssid_0", ssid);
-    if (err == ESP_OK) {
-        err = nvs_set_str(h, "psk_0", passphrase);
+    for (unsigned int i = count; i < (unsigned int)FF_NET_NVS_MAX && err == ESP_OK; i++) {
+        snprintf(k_ssid, sizeof(k_ssid), "ssid_%u", i);
+        snprintf(k_sec, sizeof(k_sec), "psk_%u", i);
+        (void)nvs_erase_key(h, k_ssid);
+        (void)nvs_erase_key(h, k_sec);
     }
     if (err == ESP_OK) {
         err = nvs_commit(h);
@@ -362,7 +403,7 @@ static void on_scan_done(const wifi_event_sta_scan_done_t *event)
 
 static void on_disconnected_multi(int reason)
 {
-    if (s_scanning) {
+    if (s_venue_offline || s_scanning) {
         return;
     }
     dhcp_watchdog_disarm();
@@ -399,15 +440,17 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     (void)arg;
     (void)base;
     if (id == WIFI_EVENT_STA_START) {
-        if (s_net_count > 1) {
-            begin_cycle();
-        } else {
-            esp_wifi_connect();
+        if (!s_venue_offline) {
+            if (s_net_count > 1) {
+                begin_cycle();
+            } else {
+                esp_wifi_connect();
+            }
         }
         return;
     }
     if (id == FF_WIFI_EVENT_RETRY) {
-        if (s_have_ip) {
+        if (s_venue_offline || s_have_ip) {
             return;
         }
         retry_action_t act = s_retry_action;
@@ -429,6 +472,9 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         dhcp_watchdog_disarm();
         load_nvs_net_overlay(&s_saved_cfg);
         s_retry_ms = WIFI_RETRY_MIN_MS;
+        if (s_venue_offline) {
+            return;
+        }
         if (s_net_count > 1) {
             if (!s_scanning) {
                 (void)esp_wifi_disconnect();
@@ -447,6 +493,10 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         return;
     }
     if (id == WIFI_EVENT_SCAN_DONE) {
+        if (s_venue_offline) {
+            s_scanning = false;
+            return;
+        }
         if (s_net_count > 1 && s_scanning) {
             on_scan_done((const wifi_event_sta_scan_done_t *)data);
         }
@@ -470,6 +520,11 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         return;
     }
     if (id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (s_venue_offline) {
+            s_have_ip = false;
+            s_joined = -1;
+            return;
+        }
         const wifi_event_sta_disconnected_t *event = (const wifi_event_sta_disconnected_t *)data;
         int reason = event != NULL ? event->reason : -1;
         improv_ble_on_sta_disconnected();
@@ -578,15 +633,7 @@ esp_err_t ff_net_wifi_start(const ff_cfg_t *cfg)
     }
     ESP_ERROR_CHECK(esp_wifi_start());
     s_wifi_started = true;
-
-    if (esp_wifi_get_max_tx_power(&s_default_qdbm) != ESP_OK) {
-        s_default_qdbm = 80;
-        ESP_LOGW(TAG, "cannot read the phy's tx power; assuming 20 dBm for the retry ladder");
-    }
-    ESP_LOGI(TAG, "tx power at start: %d.%02d dBm", s_default_qdbm / 4,
-             (s_default_qdbm % 4) * 25);
-
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MAX_MODEM));
+    init_wifi_radio_posture();
 
     if (s_net_count == 1) {
         ESP_LOGI(TAG, "wifi sta starting, ssid %s", s_nets[0].ssid);
@@ -627,6 +674,7 @@ esp_err_t ff_net_wifi_set_offline_mode(bool offline)
         retry_timer_disarm();
         dhcp_watchdog_disarm();
         improv_ble_window_stop();
+        s_scanning = false;
         s_have_ip = false;
         s_joined = -1;
         if (s_wifi_started) {
@@ -641,6 +689,7 @@ esp_err_t ff_net_wifi_set_offline_mode(bool offline)
         esp_err_t err = esp_wifi_start();
         if (err == ESP_OK) {
             s_wifi_started = true;
+            init_wifi_radio_posture();
         }
         return err;
     }

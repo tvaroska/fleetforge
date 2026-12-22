@@ -48,30 +48,100 @@ def _extract_summary_skipped(output: str) -> int:
     return 0
 
 
+_SkipBudget = tuple[str, str, str, int, bool]
+
+
+def _classify_skip_detail(
+    detail: str,
+    *,
+    allow_db_skip: bool,
+    run_minio: bool,
+    run_real_docker: bool,
+    run_real_qemu: bool,
+) -> str | None:
+    if allow_db_skip and any(snippet in detail for snippet in FORBIDDEN_DB_SNIPPETS):
+        return "db"
+    rules: tuple[tuple[bool, str, str, str], ...] = (
+        (True, "tests/test_agent_power_and_size.py", "no bundle in agent/dist", "bundle"),
+        (
+            not run_minio,
+            "tests/test_artifact_download_minio.py",
+            "MinIO tests opt-in via FF_RUN_MINIO_TESTS=1",
+            "minio_download",
+        ),
+        (
+            not run_minio,
+            "tests/test_object_store_minio.py",
+            "MinIO tests opt-in via FF_RUN_MINIO_TESTS=1",
+            "minio_store",
+        ),
+        (
+            not run_minio,
+            "tests/contracts/test_object_store_contract.py",
+            "MinIO tests opt-in via FF_RUN_MINIO_TESTS=1",
+            "minio_contract",
+        ),
+        (
+            not run_real_docker,
+            "tests/test_build_pipeline.py",
+            "opt-in via FF_RUN_REAL_DOCKER_TESTS=1",
+            "docker",
+        ),
+        (
+            not run_real_qemu,
+            "tests/test_simulation_gate.py",
+            "opt-in via FF_RUN_REAL_QEMU_TESTS=1",
+            "qemu",
+        ),
+    )
+    for enabled, path_needle, reason_needle, bucket in rules:
+        if enabled and path_needle in detail and reason_needle in detail:
+            return bucket
+    return None
+
+
+def _check_skip_budgets(counts: dict[str, int]) -> list[str]:
+    minio_total = counts["minio_download"] + counts["minio_store"] + counts["minio_contract"]
+    limits: tuple[tuple[str, int, int], ...] = (
+        ("bundle skips", counts["bundle"], MAX_BUNDLE_SKIPS),
+        ("MinIO download skips", counts["minio_download"], MAX_MINIO_DOWNLOAD_SKIPS),
+        ("MinIO store skips", counts["minio_store"], MAX_MINIO_STORE_SKIPS),
+        ("MinIO contract skips", counts["minio_contract"], MAX_MINIO_CONTRACT_SKIPS),
+        ("MinIO skips", minio_total, MAX_MINIO_SKIPS),
+        ("opt-in Docker skips", counts["docker"], MAX_OPTIN_DOCKER_SKIPS),
+        ("opt-in QEMU skips", counts["qemu"], MAX_OPTIN_QEMU_SKIPS),
+    )
+    return [
+        f"{label} ({observed}) exceeded budget ({budget})"
+        for label, observed, budget in limits
+        if observed > budget
+    ]
+
+
 def validate_pytest_output(output: str, env: Mapping[str, str]) -> list[str]:
     """Return a list of violation messages (empty list means pass)."""
     allow_db_skip = env.get("FF_ALLOW_DB_SKIP") == "1"
     if allow_db_skip and is_ci_env(env):
         return ["FF_ALLOW_DB_SKIP=1 is forbidden when CI is set"]
 
-    errors: list[str] = []
-    if not allow_db_skip:
-        for snippet in FORBIDDEN_DB_SNIPPETS:
-            if snippet in output:
-                errors.append(
-                    f"database-backed tests did not run ({snippet!r} observed in pytest output)"
-                )
+    errors = [
+        f"database-backed tests did not run ({snippet!r} observed in pytest output)"
+        for snippet in (() if allow_db_skip else FORBIDDEN_DB_SNIPPETS)
+        if snippet in output
+    ]
 
     run_minio = env.get("FF_RUN_MINIO_TESTS") == "1"
     run_real_docker = env.get("FF_RUN_REAL_DOCKER_TESTS") == "1"
     run_real_qemu = env.get("FF_RUN_REAL_QEMU_TESTS") == "1"
-    bundle_skips = 0
-    minio_download_skips = 0
-    minio_store_skips = 0
-    minio_contract_skips = 0
-    docker_skips = 0
-    qemu_skips = 0
-    db_skips = 0
+    counts = {
+        "bundle": 0,
+        "minio_download": 0,
+        "minio_store": 0,
+        "minio_contract": 0,
+        "docker": 0,
+        "qemu": 0,
+        "db": 0,
+    }
     parsed_total = 0
 
     for line in output.splitlines():
@@ -79,69 +149,20 @@ def validate_pytest_output(output: str, env: Mapping[str, str]) -> list[str]:
         if not match:
             continue
         count = int(match.group(1) or "1")
-        detail = match.group(2)
         parsed_total += count
-
-        if allow_db_skip and any(snippet in detail for snippet in FORBIDDEN_DB_SNIPPETS):
-            db_skips += count
-        elif "tests/test_agent_power_and_size.py" in detail and "no bundle in agent/dist" in detail:
-            bundle_skips += count
-        elif (
-            not run_minio
-            and "tests/test_artifact_download_minio.py" in detail
-            and "MinIO tests opt-in via FF_RUN_MINIO_TESTS=1" in detail
-        ):
-            minio_download_skips += count
-        elif (
-            not run_minio
-            and "tests/test_object_store_minio.py" in detail
-            and "MinIO tests opt-in via FF_RUN_MINIO_TESTS=1" in detail
-        ):
-            minio_store_skips += count
-        elif (
-            not run_minio
-            and "tests/contracts/test_object_store_contract.py" in detail
-            and "MinIO tests opt-in via FF_RUN_MINIO_TESTS=1" in detail
-        ):
-            minio_contract_skips += count
-        elif (
-            not run_real_docker
-            and "tests/test_build_pipeline.py" in detail
-            and "opt-in via FF_RUN_REAL_DOCKER_TESTS=1" in detail
-        ):
-            docker_skips += count
-        elif (
-            not run_real_qemu
-            and "tests/test_simulation_gate.py" in detail
-            and "opt-in via FF_RUN_REAL_QEMU_TESTS=1" in detail
-        ):
-            qemu_skips += count
-        else:
+        bucket = _classify_skip_detail(
+            match.group(2),
+            allow_db_skip=allow_db_skip,
+            run_minio=run_minio,
+            run_real_docker=run_real_docker,
+            run_real_qemu=run_real_qemu,
+        )
+        if bucket is None:
             errors.append(f"unallowlisted pytest skip: {line.strip()}")
+        else:
+            counts[bucket] += count
 
-    minio_skips = minio_download_skips + minio_store_skips + minio_contract_skips
-    if bundle_skips > MAX_BUNDLE_SKIPS:
-        errors.append(f"bundle skips ({bundle_skips}) exceeded budget ({MAX_BUNDLE_SKIPS})")
-    if minio_download_skips > MAX_MINIO_DOWNLOAD_SKIPS:
-        errors.append(
-            f"MinIO download skips ({minio_download_skips}) exceeded budget ({MAX_MINIO_DOWNLOAD_SKIPS})"
-        )
-    if minio_store_skips > MAX_MINIO_STORE_SKIPS:
-        errors.append(
-            f"MinIO store skips ({minio_store_skips}) exceeded budget ({MAX_MINIO_STORE_SKIPS})"
-        )
-    if minio_contract_skips > MAX_MINIO_CONTRACT_SKIPS:
-        errors.append(
-            f"MinIO contract skips ({minio_contract_skips}) exceeded budget ({MAX_MINIO_CONTRACT_SKIPS})"
-        )
-    if minio_skips > MAX_MINIO_SKIPS:
-        errors.append(f"MinIO skips ({minio_skips}) exceeded budget ({MAX_MINIO_SKIPS})")
-    if docker_skips > MAX_OPTIN_DOCKER_SKIPS:
-        errors.append(
-            f"opt-in Docker skips ({docker_skips}) exceeded budget ({MAX_OPTIN_DOCKER_SKIPS})"
-        )
-    if qemu_skips > MAX_OPTIN_QEMU_SKIPS:
-        errors.append(f"opt-in QEMU skips ({qemu_skips}) exceeded budget ({MAX_OPTIN_QEMU_SKIPS})")
+    errors.extend(_check_skip_budgets(counts))
 
     summary_skipped = _extract_summary_skipped(output)
     if summary_skipped != parsed_total:
@@ -155,7 +176,7 @@ def validate_pytest_output(output: str, env: Mapping[str, str]) -> list[str]:
         + (0 if run_real_docker else MAX_OPTIN_DOCKER_SKIPS)
         + (0 if run_real_qemu else MAX_OPTIN_QEMU_SKIPS)
     )
-    non_db_skipped = summary_skipped - (db_skips if allow_db_skip else 0)
+    non_db_skipped = summary_skipped - (counts["db"] if allow_db_skip else 0)
     if non_db_skipped > max_non_db:
         errors.append(f"total skipped tests ({non_db_skipped}) exceeded budget ({max_non_db})")
 

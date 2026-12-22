@@ -255,6 +255,42 @@ describe('validateFfCfg', () => {
   it('rejects an unknown link', () => {
     expect(() => validateFfCfg({ ...MINIMAL, link: 'lora' })).toThrow(/link/)
   })
+
+  it('enforces hb_s bounds 1..86400 and UTF-8 byte caps matching ff_cfg.h (FE-4)', () => {
+    expect(() => validateFfCfg({ ...MINIMAL, link: 'ethernet', hb_s: 0 })).toThrow(/1 and 86400/)
+    expect(() => validateFfCfg({ ...MINIMAL, link: 'ethernet', hb_s: 86401 })).toThrow(
+      /1 and 86400/,
+    )
+    expect(() => validateFfCfg({ ...MINIMAL, link: 'ethernet', hb_s: 86400 })).not.toThrow()
+    expect(() =>
+      validateFfCfg({
+        ...MINIMAL,
+        link: 'ethernet',
+        api_base: 'https://example.com/' + 'a'.repeat(140),
+      }),
+    ).toThrow(/api_base is over 159 bytes/)
+    expect(() =>
+      validateFfCfg({
+        ...MINIMAL,
+        link: 'ethernet',
+        mqtt_uri: 'mqtts://broker.example.com/' + 'b'.repeat(140),
+      }),
+    ).toThrow(/mqtt_uri is over 159 bytes/)
+    expect(() =>
+      validateFfCfg({
+        ...MINIMAL,
+        link: 'ethernet',
+        token: 'ffe_' + 'x'.repeat(124),
+      }),
+    ).toThrow(/token is over 127 bytes/)
+    expect(() =>
+      validateFfCfg({
+        ...MINIMAL,
+        link: 'ethernet',
+        ntp: 'n'.repeat(64),
+      }),
+    ).toThrow(/ntp is over 63 bytes/)
+  })
 })
 
 describe('validateFfCfg — known networks', () => {

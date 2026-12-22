@@ -22,11 +22,12 @@ import logging
 import uuid
 from typing import Any
 
-from sqlalchemy import case, func
+from sqlalchemy import case, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fleetforge.db.models import DEFAULT_PROJECT_ID, Device
+from fleetforge.surface_store import purge_device_surfaces
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +110,13 @@ async def enroll_device(
         values["proto"] = 1
     values["safe_mode"] = bool(values.get("safe_mode"))
 
+    existing = await session.scalar(
+        select(Device).where(Device.device_id == device_id).with_for_update()
+    )
+    needs_surface_purge = existing is not None and (
+        existing.project_id != project_id or existing.decommissioned_at is not None
+    )
+
     statement = insert(Device).values(**values)
     same_live_project = (
         Device.project_id == statement.excluded.project_id
@@ -154,4 +162,6 @@ async def enroll_device(
         )
     ).one()
     await session.flush()
+    if needs_surface_purge:
+        await purge_device_surfaces(session, device_id)
     return row

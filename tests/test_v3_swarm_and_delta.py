@@ -544,7 +544,19 @@ class TestSwarmHierarchyEdgeRelayAndAirtimeRollout:
 
                 cmd_1 = publisher.published[0][1]["id"]
                 cmd_2 = publisher.published[1][1]["id"]
-                with patch("fleetforge.ingest.handlers.emit", side_effect=_counting_emit):
+                seen_settings: list[object] = []
+                from fleetforge.ingest.handlers import handle_up_message as real_handle
+
+                async def _spy_handle(*args: Any, **kwargs: Any) -> Any:
+                    seen_settings.append(kwargs.get("settings"))
+                    return await real_handle(*args, **kwargs)
+
+                with (
+                    patch("fleetforge.ingest.handlers.emit", side_effect=_counting_emit),
+                    patch(
+                        "fleetforge.api.routers.swarm.handle_up_message", side_effect=_spy_handle
+                    ),
+                ):
                     sync_resp = await client.post(
                         "/v1/devices/a4cf12b30001/relay-sync",
                         headers=headers,
@@ -572,6 +584,7 @@ class TestSwarmHierarchyEdgeRelayAndAirtimeRollout:
                 assert sync_body["statuses_recorded"] == 2
                 assert sync_body["telemetry_batches_recorded"] == 1
                 assert emit_count == 3, f"expected 1 emit per envelope (3), got {emit_count}"
+                assert seen_settings and all(s is not None for s in seen_settings)
                 assert patch_sha in sync_body["cached_artifacts"]
 
                 # Spoofing a device NOT attached to `a4cf12b30001` is refused with 403!
