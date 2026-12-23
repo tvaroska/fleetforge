@@ -45,7 +45,7 @@ with `lvgl/lvgl` `9.6.1` (`CONFIG_LV_MEM_SIZE=65536`) and `joltwallet/littlefs` 
 | Profile | Target | Layout | `app.bin` Size (B) | `ota_0` Slot (B) | Free Headroom (B) | Static Internal DRAM/DIRAM Free (B) | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `sdkconfig.eink-4m` | `esp32s3` | `ab-4m-v1` | `1,346,848` | `1,966,080` | `619,232` (`31.5%`) | `138,169` / `341,760` (`DIRAM`) | `PASS` (`>= 204,800 B`) |
-| `sdkconfig.waveshare-397-bench` | `esp32s3` | `ab-4m-v1` | `1,434,928` | `1,966,080` | `531,152` (`27.0%`) | `125,281` / `341,760` (`DIRAM`) | `PASS` (`>= 204,800 B`) |
+| `sdkconfig.waveshare-397-bench` | `esp32s3` | `ab-4m-v1` | `1,449,888` | `1,966,080` | `516,192` (`26.3%`) | `114,349` / `341,760` (`DIRAM` + `8 MB` Octal PSRAM) | `PASS` (`>= 204,800 B`) |
 | `sdkconfig.eink-8m-offline` | `esp32s3` | `ab-8m-ui-v1` | `1,381,008` | `3,145,728` | `1,764,720` (`56.1%`) | `138,025` / `341,760` (`DIRAM`) | `PASS` |
 | `sdkconfig.lcd-8m` | `esp32s3` | `ab-8m-ui-v1` | `1,392,016` | `3,145,728` | `1,753,712` (`55.7%`) | `107,269` / `341,760` (`DIRAM`) | `PASS` |
 | `surface_node` QEMU (`esp32`, mode 3) | `esp32` | `ab-4m-v1` | `1,368,272` | `1,966,080` | `597,808` (`30.4%`) | `46,032` / `180,736` (`DRAM`) | `PASS` (modes 1/2: `1,368,208` / `1,368,128` B) |
@@ -58,8 +58,14 @@ Notes:
   overflows `dram0_0_seg` (previously overflowed by `1,976 B` with a static `.bss` buffer).
 - `idf.py size` reports static `DRAM`/`DIRAM` remaining before runtime heap allocations
   (`rx_buf` `16,384 B`, `work_surface`, Wi-Fi, mbedTLS, and the lazy `48,008 B` `I1` buffer).
-  Live concurrent `mqtts://` + HTTPS runtime socket heap (`largest_free_block`) remains to be
-  measured on target silicon / a live TLS broker.
+  Live target-silicon validation on a Waveshare `ESP32-S3-ePaper-3.97` (`ESP32-S3R8`) showed
+  that without PSRAM (`1.0.0`, `125,281 B` static DIRAM free), concurrent Wi-Fi + MQTTS +
+  `CONFIG_LV_MEM_SIZE=65536` leaves `< 48,008 B` contiguous internal DRAM for the full-frame
+  `I1` buffer — triggering `ui_panel_init_fault` and proving `PENDING_VERIFY` bootloader
+  auto-rollback in `13.7 s`. Enabling 8 MB Octal PSRAM in `sdkconfig.waveshare-397-bench`
+  (`1.0.1`) and allocating `s_lvgl_buf` with `MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT` plus a
+  `4,096 B` internal `DMA_ATTR` SPI bounce buffer left `103,743–109,107 B` free internal
+  8-bit DRAM (`largest_free_block = 31,744 B`) across live `200` render and `304` polls.
 
 ## 2. Adopting `partitions-8m-ui.csv` (`ab-8m-ui-v1`) via `/v1/partition-profiles`
 
@@ -156,6 +162,19 @@ running standalone offline (`ff_set_offline_mode(true)` without a live MQTT brok
 | `3` | Render fault | `outcome=6` (`http=0`, `parse=0`, `gen=1`) | `ON` -> `OFF` | `act=1 ok=0 reason=ui_render_fault` (rollback) | `0x2` (`VALID`) / `0x3` (`INVALID`) | Booted `0x20000` (`fleetforge-agent`) |
 
 ### 24h Sleepy Hardware Soak Log Template
+
+#### Live USB Bench Bring-Up Observations (2026-12-23, Waveshare `ESP32-S3-ePaper-3.97`, `VBUS = 1`)
+
+USB-powered OTA & MicroSurface checks completed on physical silicon (`VBAT` coulomb
+integration, unplugged battery deep-sleep `uA`, and `24h` soak remain `PENDING PHYSICAL SILICON`):
+
+| Build | Event | `ms_wake` Outcome | `ALDO3` | Duration / Refresh | Free Internal DRAM / Largest Block | Result |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `1.0.0` (no PSRAM) | `PENDING_VERIFY` OTA boot | `GET /surface` `200 OK`, then `ui_panel_init_fault` | Stayed `OFF` | `13.7 s` rollback | `< 48,008 B` contiguous | Auto-rolled back cleanly to prior `ota_1` slot (`UI-9` rollback verified on silicon) |
+| `1.0.1` (Octal PSRAM) | `PENDING_VERIFY` OTA boot (`cold`) | `RENDERED` (`out=2`, `http=200`) | `ON -> OFF` | `awake=11.72 s` (`epd_refresh=2.313 s`) | `103,743 B` / `31,744 B` | Confirmed (`selftest passed`, `power_class=sleepy`, `expected_wake_s=7200`) |
+| `1.0.1` (Octal PSRAM) | `+60 s` USB timer poll | `NOOP_304` (`out=0`, `http=304`) | `OFF` (`epd_init` skipped) | `awake=1.472 s` | `109,107 B` / `31,744 B` | Verified `304` pre-`epd_init()` gate on silicon |
+
+#### Unplugged `VBAT` 24h Sleepy Soak Log
 
 | Timestamp (UTC) | Boot / Wake # | Wake Cause (`timer`/`ext1`/`cold`) | `ms_wake` Outcome | `ALDO3` State | `PENDING_VERIFY` / Rollback | `VBAT` (V) | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |

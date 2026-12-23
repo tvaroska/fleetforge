@@ -9,12 +9,14 @@
 #include "driver/i2c_master.h"
 #include "driver/rtc_io.h"
 #include "driver/spi_master.h"
+#include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "ff_log.h"
 #include "ff_ms_display.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -24,6 +26,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #define WS_PIN_I2C_SDA 41
 #define WS_PIN_I2C_SCL 42
@@ -95,6 +98,8 @@ static ws_panel_ctx_t s_ctx;
 /* Allocated lazily inside ws_init() after HTTPS closes and freed in ws_power_down()
  * so 304 wakes allocate 0 B of DRAM. */
 static uint8_t *s_lvgl_buf;
+/* Internal DMA bounce buffer so SPI3 polling transfers work cleanly when s_lvgl_buf is in PSRAM. */
+static DMA_ATTR uint8_t s_spi_dma_buf[4096];
 
 static esp_err_t pmic_read_reg_locked(uint8_t reg, uint8_t *out)
 {
@@ -258,8 +263,9 @@ static esp_err_t spi_write(const uint8_t *buf, size_t len)
 {
     for (size_t i = 0; i < len;) {
         size_t rem = len - i;
-        size_t n = rem < 4096u ? rem : 4096u;
-        spi_transaction_t t = {.length = n * 8u, .tx_buffer = buf + i};
+        size_t n = rem < sizeof(s_spi_dma_buf) ? rem : sizeof(s_spi_dma_buf);
+        memcpy(s_spi_dma_buf, buf + i, n);
+        spi_transaction_t t = {.length = n * 8u, .tx_buffer = s_spi_dma_buf};
         ESP_RETURN_ON_ERROR(spi_device_polling_transmit(s_spi, &t), TAG, "spi tx");
         i += n;
     }
@@ -364,7 +370,9 @@ static void ws_power_down(void *ctx);
 static int ws_init(void *ctx)
 {
     ws_panel_ctx_t *p = (ws_panel_ctx_t *)ctx;
-    if (waveshare_397_pmic_init() != ESP_OK) {
+    esp_err_t err = waveshare_397_pmic_init();
+    if (err != ESP_OK) {
+        (void)ff_logf('E', "ws_init fail pmic=%s", esp_err_to_name(err));
         return -1;
     }
 
@@ -374,19 +382,27 @@ static int ws_init(void *ctx)
     }
     if (s_lvgl_buf == NULL) {
         s_lvgl_buf = (uint8_t *)heap_caps_aligned_calloc(
-            8u, 1u, WS_EPD_BUF_BYTES, MALLOC_CAP_8BIT);
+            8u, 1u, WS_EPD_BUF_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (s_lvgl_buf == NULL) {
+            s_lvgl_buf = (uint8_t *)heap_caps_aligned_calloc(
+                8u, 1u, WS_EPD_BUF_BYTES, MALLOC_CAP_8BIT);
+        }
+        if (s_lvgl_buf == NULL) {
+            unsigned free_int =
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            unsigned largest = (unsigned)heap_caps_get_largest_free_block(
+                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
             ESP_LOGE(TAG, "epd_init OOM need=%u free=%u largest=%u",
-                     (unsigned)WS_EPD_BUF_BYTES,
-                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                     (unsigned)heap_caps_get_largest_free_block(
-                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+                     (unsigned)WS_EPD_BUF_BYTES, free_int, largest);
+            (void)ff_logf('E', "ws_init fail oom need=%u ih=%u lb=%u",
+                          (unsigned)WS_EPD_BUF_BYTES, free_int, largest);
             return -1;
         }
     }
     if (p->disp == NULL) {
         p->disp = lv_display_create(WS_EPD_WIDTH, WS_EPD_HEIGHT);
         if (p->disp == NULL) {
+            (void)ff_logf('E', "ws_init fail lv_display_create");
             ws_power_down(p);
             return -1;
         }
@@ -396,7 +412,8 @@ static int ws_init(void *ctx)
         lv_display_set_flush_cb(p->disp, ws_flush_cb);
     }
 
-    if (drive_panel_pins_low() != ESP_OK) {
+    if ((err = drive_panel_pins_low()) != ESP_OK) {
+        (void)ff_logf('E', "ws_init fail pins=%s", esp_err_to_name(err));
         ws_power_down(p);
         return -1;
     }
@@ -405,16 +422,19 @@ static int ws_init(void *ctx)
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
     };
-    if (gpio_config(&in) != ESP_OK) {
+    if ((err = gpio_config(&in)) != ESP_OK) {
+        (void)ff_logf('E', "ws_init fail busy=%s", esp_err_to_name(err));
         ws_power_down(p);
         return -1;
     }
-    if (pmic_set_aldo3(false) != ESP_OK) {
+    if ((err = pmic_set_aldo3(false)) != ESP_OK) {
+        (void)ff_logf('E', "ws_init fail aldo3_off=%s", esp_err_to_name(err));
         ws_power_down(p);
         return -1;
     }
     vTaskDelay(pdMS_TO_TICKS(200));
-    if (pmic_set_aldo3(true) != ESP_OK) {
+    if ((err = pmic_set_aldo3(true)) != ESP_OK) {
+        (void)ff_logf('E', "ws_init fail aldo3_on=%s", esp_err_to_name(err));
         ws_power_down(p);
         return -1;
     }
@@ -433,7 +453,8 @@ static int ws_init(void *ctx)
             .quadhd_io_num = -1,
             .max_transfer_sz = 4096,
         };
-        if (spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) {
+        if ((err = spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO)) != ESP_OK) {
+            (void)ff_logf('E', "ws_init fail spi_init=%s", esp_err_to_name(err));
             ws_power_down(p);
             return -1;
         }
@@ -443,7 +464,8 @@ static int ws_init(void *ctx)
             .spics_io_num = -1,
             .queue_size = 1,
         };
-        if (spi_bus_add_device(SPI3_HOST, &dev, &s_spi) != ESP_OK) {
+        if ((err = spi_bus_add_device(SPI3_HOST, &dev, &s_spi)) != ESP_OK) {
+            (void)ff_logf('E', "ws_init fail spi_dev=%s", esp_err_to_name(err));
             (void)spi_bus_free(SPI3_HOST);
             ws_power_down(p);
             return -1;
@@ -475,12 +497,17 @@ static int ws_render(void *ctx, const ms_surface_t *surface, bool stale)
     };
     ms_lvgl_ui_t ui;
     if (!ms_lvgl_render_surface(scr, surface, stale, &dcfg, &ui)) {
+        (void)ff_logf('E', "ws_render fail lvgl");
         return -1;
     }
     s_flush_err = ESP_OK;
     lv_refr_now(p->disp);
     ms_lvgl_ui_destroy(&ui);
-    return s_flush_err == ESP_OK ? 0 : -1;
+    if (s_flush_err != ESP_OK) {
+        (void)ff_logf('E', "ws_render fail flush=%s", esp_err_to_name(s_flush_err));
+        return -1;
+    }
+    return 0;
 }
 
 static void ws_power_down(void *ctx)

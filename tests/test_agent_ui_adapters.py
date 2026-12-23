@@ -938,6 +938,8 @@ def test_surface_node_sleepy_lock_and_fault_isolation_invariants() -> None:
     assert "heap_caps_free(s_lvgl_buf)" in panel_c
     assert "s_lvgl_buf[" not in ws_c
     assert "heap_caps_aligned_calloc(" in ws_c
+    assert "MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT" in ws_c
+    assert "DMA_ATTR uint8_t s_spi_dma_buf[" in ws_c
     assert "heap_caps_free(s_lvgl_buf)" in ws_c
     assert "GPIO_PULLUP_DISABLE" in ws_c
     assert "esp_deep_sleep_start();" in ws_c
@@ -1006,3 +1008,20 @@ def test_8mb_profile_partition_geometry_and_sdkconfig_posture() -> None:
             if line.startswith(forbidden_prefixes):
                 assert not line.endswith("=y"), f"{cfg_path.name} enables eFuse option {line}"
             assert not re.match(r"CONFIG_LV_MEM_SIZE_KILOBYTES=", line)
+
+    ws_lines = {
+        line.strip()
+        for line in (PROFILES_DIR / "sdkconfig.waveshare-397-bench")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    # Escape analysis (env_parity): ESP32-S3R8 bench builds with CONFIG_LV_MEM_SIZE=65536
+    # need Octal PSRAM enabled so the lazy 48,008 B I1 framebuffer does not OOM internal DRAM.
+    assert {
+        "CONFIG_SPIRAM=y",
+        "CONFIG_SPIRAM_MODE_OCT=y",
+        "CONFIG_SPIRAM_USE_MALLOC=y",
+        "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384",
+        "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=n",
+    } <= ws_lines

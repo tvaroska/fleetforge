@@ -117,6 +117,10 @@ static void report_selftest_verdict(const ms_wake_result_t *res)
     if (act == MS_VERDICT_DEFER) {
         return;
     }
+    if (!st_ok) {
+        /* Give ff_log's 5 s flush loop one window to ship diagnostic lines before rollback. */
+        vTaskDelay(pdMS_TO_TICKS(5500));
+    }
     for (int attempt = 0; attempt < 25; attempt++) {
         if (ff_selftest_report(st_ok, st_reason) != ESP_ERR_INVALID_STATE) {
             break;
