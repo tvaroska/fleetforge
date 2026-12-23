@@ -47,6 +47,9 @@ extern "C" {
 #define FF_CFG_MAX_PSK 65  /* WPA2: 63 characters + NUL */
 #define FF_CFG_MAX_NTP 64
 #define FF_CFG_MAX_POWER 16
+/* Optional PEM root CA trust anchor (`ca`, S-4). Stored outside ff_cfg_t in ff_cfg.c so
+ * callers keeping ff_cfg_t on the stack stay under -Wframe-larger-than=1024. */
+#define FF_CFG_MAX_CA_PEM 1024
 
 /* Known networks (spec/device-protocol.md -> Known networks): the top-level ssid/psk plus
  * up to three more in `nets`. Retyped against agent/tools/ff_cfg.py::MAX_NETWORKS, which
@@ -88,6 +91,9 @@ typedef struct {
     ff_link_t link;
     int hb_s;   /* heartbeat seconds */
     int wake_s; /* expected_wake_interval_s; 0 = absent (reported as null) */
+    /* Optional local-CA PEM trust anchor (`ca`, S-4), or NULL when absent. Points to
+     * static storage owned by ff_cfg.c so ff_cfg_t stays under 1 KB on caller stacks. */
+    const char *ca_pem;
 } ff_cfg_t;
 
 /*

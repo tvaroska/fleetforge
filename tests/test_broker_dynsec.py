@@ -340,6 +340,9 @@ async def test_enroll_device_upsert_resets_transient_health_and_cfg_columns() ->
         def one(self) -> Device:
             return Device(device_id=DEVICE_ID)
 
+        def one_or_none(self) -> Device | None:
+            return Device(device_id=DEVICE_ID)
+
     async def _fake_scalars(stmt: Any, **kwargs: Any) -> _FakeScalarResult:
         compiled = stmt.compile(
             dialect=postgresql.dialect(),

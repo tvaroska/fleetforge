@@ -305,11 +305,12 @@ sim-fleet count='3' *args='':
 # `scripts/` is also linted: capacity_snapshot.py is piped to prod over ssh and must
 # run with Python 3.11+ stdlib only, no project dependencies.
 lint:
-    uv run --no-sync ruff check --no-cache src/ tests/ alembic/ agent/tools/ scripts/
-    uv run --no-sync ruff format --check src/ tests/ alembic/ agent/tools/ scripts/
+    uv run --no-sync ruff check --no-cache src/ tests/ alembic/ agent/tools/ scripts/ linux_agent/ examples/agent_ui/
+    uv run --no-sync ruff format --check src/ tests/ alembic/ agent/tools/ scripts/ linux_agent/ examples/agent_ui/
 
 typecheck:
-    uv run --no-sync mypy --config-file pyproject.toml src/ tests/ agent/tools/ scripts/
+    uv run --no-sync mypy --config-file pyproject.toml src/ tests/ alembic/ agent/tools/ scripts/ linux_agent/
+    MYPYPATH=src uv run --no-sync mypy --config-file pyproject.toml --explicit-package-bases examples/agent_ui/
 
 # Unified local & CI gate (`scripts/ci_gate.sh`; fails unless PostgreSQL is reachable).
 test:
@@ -499,6 +500,40 @@ agent-verify target="esp32" flags="":
     docker run --rm -v "$PWD/agent/dist/{{ target }}:/d:ro" --entrypoint bash {{ idf_image }} -c \
         '. $IDF_PATH/export.sh >/dev/null 2>&1 && python $IDF_PATH/components/partition_table/gen_esp32part.py /d/partition-table.bin'
     @echo "BUNDLE OK: {{ target }}"
+
+# Opt-in Hardware Secure Boot v2 build for newly flashed boards only (`ab-4m-sb2-v1`).
+# One-way irreversible eFuse burn; requires external signing before flashing.
+agent-build-secureboot target="esp32" primary_pubkey="" secondary_pubkey="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -z "{{ primary_pubkey }}" || -z "{{ secondary_pubkey }}" ]]; then
+        echo "error: Secure Boot v2 requires production primary_pubkey and secondary_pubkey PEM files" >&2
+        exit 2
+    fi
+    out_dir="agent/dist/{{ target }}.ab-4m-sb2-v1"
+    mkdir -p "$out_dir"
+    DOCKER_BUILDKIT=1 docker build \
+        --target export \
+        --output type=local,dest="$out_dir" \
+        --build-arg IDF_IMAGE={{ idf_image }} \
+        --build-arg IDF_TARGET={{ target }} \
+        --build-arg FF_SECURE_BOOT_V2=1 \
+        --build-arg FF_OTA_PRODUCTION_BUILD=1 \
+        --build-arg "FF_OTA_SIGNING_PUBKEY_PRIMARY_PEM=$(cat "{{ primary_pubkey }}")" \
+        --build-arg "FF_OTA_SIGNING_PUBKEY_SECONDARY_PEM=$(cat "{{ secondary_pubkey }}")" \
+        --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" \
+        agent
+    just agent-verify-secureboot {{ target }}
+
+agent-verify-secureboot target="esp32":
+    python3 agent/tools/verify_bundle.py --allow-secure-boot-v2 "agent/dist/{{ target }}.ab-4m-sb2-v1"
+    docker run --rm -v "$PWD/agent/dist/{{ target }}.ab-4m-sb2-v1:/d:ro" --entrypoint bash {{ idf_image }} -c \
+        '. $IDF_PATH/export.sh >/dev/null 2>&1 && python $IDF_PATH/components/partition_table/gen_esp32part.py /d/partition-table.bin'
+    @echo "SB2 BUNDLE OK: {{ target }}"
+
+# Sign bootloader.bin + app.bin externally with espsecure.py v2 (keyfile outside repo).
+agent-sign-secureboot *args:
+    python3 agent/tools/sign_secureboot.py {{ args }}
 
 # Every bundle in `agent_targets` must exist and must have been built from a commit
 # that already contains the newest change to the agent sources (S0-infra-2). v0.3.0

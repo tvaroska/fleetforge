@@ -18,6 +18,8 @@
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "esp_timer.h"
+#include "ff_cfg_internal.h"
+#include "ff_store_internal.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "mbedtls/base64.h"
@@ -261,7 +263,7 @@ esp_err_t resume_range_perform(esp_https_ota_handle_t handle, const ff_ota_cmd_t
         int start = offset > 0 ? offset : 0;
         char range_hdr[48];
         snprintf(range_hdr, sizeof(range_hdr), "bytes=%d-", start);
-        memcpy(s_resume_range_hdr, range_hdr, sizeof(s_resume_range_hdr));
+        snprintf(s_resume_range_hdr, sizeof(s_resume_range_hdr), "%s", range_hdr);
         ESP_LOGW(TAG, "update %s: transient transfer fault at %d bytes; retry %d/%d in %" PRIu32
                       " ms (%s)",
                  cmd->cmd_id, offset, attempt + 1, OTA_MAX_RETRIES, delay_ms, range_hdr);
@@ -352,10 +354,19 @@ esp_err_t resolve_artifact_url(const char *url, char *out)
     out[0] = '\0';
     redirect_capture_t capture = {.url = out, .overflow = false};
 
+    const char *ca_pem = ff_cfg_ca_pem();
+    const char *client_cert = NULL;
+    const char *client_key = NULL;
+    if (ff_cfg_same_origin(ff_cfg_api_base(), url)) {
+        (void)ff_store_load_mtls(&client_cert, &client_key);
+    }
     esp_http_client_config_t config = {
         .url = url,
         .method = HTTP_METHOD_GET,
-        .crt_bundle_attach = esp_crt_bundle_attach,
+        .cert_pem = ca_pem,
+        .client_cert_pem = client_cert,
+        .client_key_pem = client_key,
+        .crt_bundle_attach = ca_pem != NULL ? NULL : esp_crt_bundle_attach,
         .timeout_ms = OTA_HTTP_TIMEOUT_MS,
         .buffer_size = OTA_HTTP_RX_BUFFER,
         .buffer_size_tx = OTA_HTTP_TX_BUFFER,
@@ -408,6 +419,11 @@ esp_err_t resolve_artifact_url(const char *url, char *out)
     if (strncasecmp(out, "http://", 7) != 0 && strncasecmp(out, "https://", 8) != 0) {
         out[0] = '\0';
         ESP_LOGE(TAG, "the artifact link redirected to a relative Location");
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    if (strncasecmp(url, "https://", 8) == 0 && strncasecmp(out, "http://", 7) == 0) {
+        out[0] = '\0';
+        ESP_LOGE(TAG, "refusing https to http downgrade redirect on artifact link");
         return ESP_ERR_INVALID_RESPONSE;
     }
     ESP_LOGI(TAG, "artifact link redirected (%d) to the object store", status);

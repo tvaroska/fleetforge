@@ -46,9 +46,10 @@ assert len(heads) == 1, f"expected a single Alembic head, found {heads}"
 
 "${PYTHON_BIN}" scripts/generate_openapi_ts.py --check
 
-"${RUFF_BIN}" check --no-cache src/ tests/ alembic/ agent/tools/ scripts/
-"${RUFF_BIN}" format --check --no-cache src/ tests/ alembic/ agent/tools/ scripts/
-"${MYPY_BIN}" --config-file pyproject.toml --cache-dir=/tmp/fleetforge-mypy-cache src/ tests/ alembic/ agent/tools/ scripts/
+"${RUFF_BIN}" check --no-cache src/ tests/ alembic/ agent/tools/ scripts/ linux_agent/ examples/agent_ui/
+"${RUFF_BIN}" format --check --no-cache src/ tests/ alembic/ agent/tools/ scripts/ linux_agent/ examples/agent_ui/
+"${MYPY_BIN}" --config-file pyproject.toml --cache-dir=/tmp/fleetforge-mypy-cache src/ tests/ alembic/ agent/tools/ scripts/ linux_agent/
+MYPYPATH="${REPO_ROOT}/src" "${MYPY_BIN}" --config-file pyproject.toml --cache-dir=/tmp/fleetforge-mypy-cache --explicit-package-bases examples/agent_ui/
 
 PYTEST_OUT="$(mktemp /tmp/fleetforge-pytest.XXXXXX)"
 trap 'rm -f "${PYTEST_OUT}"' EXIT

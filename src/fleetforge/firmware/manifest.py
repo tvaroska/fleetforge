@@ -165,6 +165,7 @@ class BundleManifest(BaseModel):
     # in the registry, and refusing to load one would take the flasher offline for a field
     # that only the *new* flow needs.
     config_partition: ConfigPartition | None = None
+    secure_boot_v2: bool = False
     parts: list[PartManifest] = Field(min_length=1)
 
 

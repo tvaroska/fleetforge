@@ -1,0 +1,2 @@
+# Classic ESP32 requires ECO3 (revision v3.0+) for Hardware Secure Boot v2.
+CONFIG_ESP32_REV_MIN_3=y

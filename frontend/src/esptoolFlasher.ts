@@ -24,11 +24,12 @@
 //   image. Expected, harmless, and not something to "fix".
 
 import { ESPLoader, Transport, type FlashSizeValues } from 'esptool-js'
-import { checkChosenPort, explainFlashError } from './flasher'
+import { assertSecureBootFlashAllowed, checkChosenPort, explainFlashError } from './flasher'
 import type { BoardFlasher, ChipInfo, FlashPart, FlasherFactory, WriteOptions } from './flasher'
 
 class EsptoolFlasher implements BoardFlasher {
   private closed = false
+  private detectedChip: ChipInfo | null = null
 
   constructor(
     private readonly loader: ESPLoader,
@@ -55,16 +56,24 @@ class EsptoolFlasher implements BoardFlasher {
     const flashSizeBytes = this.loader.flashSizeBytes(
       (await this.loader.detectFlashSize()) as FlashSizeValues,
     )
-    return {
+    const info: ChipInfo = {
       chipName: chip.CHIP_NAME,
       description,
       macAddress,
       flashSizeBytes,
       features: await chip.getChipFeatures(this.loader),
     }
+    this.detectedChip = info
+    return info
   }
 
   async write(parts: FlashPart[], options: WriteOptions): Promise<void> {
+    assertSecureBootFlashAllowed({
+      ...(options.secureBoot ?? {}),
+      parts,
+      chip: options.secureBoot?.chip ?? this.detectedChip ?? undefined,
+      eraseAll: false,
+    })
     await this.loader.writeFlash({
       fileArray: parts.map((part) => ({ data: part.data, address: part.address })),
       // See the header: 'keep' three times, on purpose.

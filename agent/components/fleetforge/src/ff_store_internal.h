@@ -41,6 +41,12 @@ extern "C" {
  * new token (Arduino IDE upload, a future "keep identity" flash), accepted in
  * docs/features/board-profiles.md. */
 #define FF_STORE_KEY_ROLLBACK_CAPABLE "rb_cap"
+/* Optional per-device X.509 mTLS client certificate and private key (S-3, <= 15-char NVS
+ * keys in the same "ff" namespace so ff_store_sync_token() erases them on a new token). */
+#define FF_STORE_KEY_TLS_CERT "tls_cert"
+#define FF_STORE_KEY_TLS_KEY "tls_key"
+#define FF_STORE_MAX_TLS_CERT 2048
+#define FF_STORE_MAX_TLS_KEY 1024
 
 /* R2b-fw-2. True only when FF_STORE_KEY_ROLLBACK_CAPABLE reads back as exactly 1. Absent,
  * unreadable, a missing namespace or any other value is "unknown" and answers false;
@@ -51,6 +57,14 @@ bool ff_store_load_rollback_capable(void);
  * agent can only ever store `true` (DECISIONS 2026-10-04 A3). Storing `false` is
  * R2b-test-5's follow-up. Errors are logged and returned. */
 esp_err_t ff_store_save_rollback_capable(void);
+
+/* S-3 optional mTLS client credential helpers. Under CONFIG_FF_MTLS_ENABLED=0 (default)
+ * these compile to zero-BSS stubs returning false / ESP_ERR_NOT_SUPPORTED. Returned
+ * pointers remain valid until ff_store_save_mtls(), ff_store_clear_mtls(), or a token
+ * change in ff_store_sync_token(). Private key bytes are never logged. */
+bool ff_store_load_mtls(const char **out_cert_pem, const char **out_key_pem);
+esp_err_t ff_store_save_mtls(const char *cert_pem, const char *key_pem);
+void ff_store_clear_mtls(void);
 
 #ifdef __cplusplus
 }

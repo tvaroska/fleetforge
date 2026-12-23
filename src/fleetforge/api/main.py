@@ -41,12 +41,14 @@ from fleetforge.api.routers import (
     builds,
     commands,
     deploys,
+    device_certs,
     device_secrets,
     devices,
     enroll,
     enrollment,
     events,
     groups,
+    metrics,
     partition_profiles,
     policies,
     progress,
@@ -82,6 +84,7 @@ _ROUTERS = (
     enroll.router,
     events.router,
     devices.router,
+    device_certs.router,
     device_secrets.router,
     agent.router,
     progress.router,
@@ -93,6 +96,7 @@ _ROUTERS = (
     artifact_download.router,
     deploys.router,
     commands.router,
+    metrics.router,
 )
 
 
@@ -308,6 +312,10 @@ def create_app(
         from fleetforge.api.routers import surfaces as surfaces_router
 
         app.include_router(surfaces_router.router)
+    if settings is not None and settings.ff_mcp_enabled:
+        from fleetforge.api.routers import mcp as mcp_router
+
+        app.include_router(mcp_router.router)
     _register_health_routes(app)
     return app
 

@@ -40,8 +40,8 @@ FROM nginx:alpine AS production
 
 # Writable temp/cache dirs so nginx can run unprivileged.
 RUN apk upgrade --no-cache && \
-    mkdir -p /tmp/nginx && \
-    chown -R nginx:nginx /tmp/nginx /var/log/nginx /var/cache/nginx && \
+    mkdir -p /tmp/nginx /etc/nginx/fleetforge.d && \
+    chown -R nginx:nginx /tmp/nginx /etc/nginx/fleetforge.d /var/log/nginx /var/cache/nginx && \
     chmod -R 755 /var/log/nginx
 
 COPY --chown=nginx:nginx --from=builder /app/dist /usr/share/nginx/html

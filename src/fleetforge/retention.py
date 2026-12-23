@@ -86,6 +86,14 @@ _DELETE_SURFACE_IDEM_SQL = text("DELETE FROM surface_idem WHERE created_at <= :c
 _DELETE_SURFACE_ACTIONS_SQL = text(
     "DELETE FROM surface_actions WHERE acked_at IS NOT NULL AND acked_at <= :cutoff"
 )
+MCP_NONCE_SKEW_MARGIN = dt.timedelta(minutes=5)
+DEVICE_CERT_EXPIRED_RETENTION = dt.timedelta(days=7)
+
+_DELETE_MCP_MRTR_NONCES_SQL = text("DELETE FROM mcp_mrtr_nonces WHERE expires_at <= :cutoff")
+_DELETE_MCP_TASKS_SQL = text("DELETE FROM mcp_tasks WHERE expires_at <= :cutoff")
+_DELETE_EXPIRED_DEVICE_CERTS_SQL = text(
+    "DELETE FROM device_certificates WHERE not_after <= :cutoff"
+)
 
 _DELETE_ENROLLMENT_TOKENS_SQL = text(
     """
@@ -278,6 +286,9 @@ class SweepResult:
     artifacts: int = 0
     surface_actions: int = 0
     surface_idem: int = 0
+    mcp_mrtr_nonces: int = 0
+    mcp_tasks: int = 0
+    device_certificates: int = 0
     orphan_sha256s: tuple[str, ...] = ()
 
     @property
@@ -293,6 +304,9 @@ class SweepResult:
             + self.artifacts
             + self.surface_actions
             + self.surface_idem
+            + self.mcp_mrtr_nonces
+            + self.mcp_tasks
+            + self.device_certificates
         )
 
 
@@ -352,6 +366,23 @@ async def sweep(
                 _DELETE_SURFACE_ACTIONS_SQL, {"cutoff": now - SURFACE_ACTION_RETENTION}
             )
         )
+    mcp_mrtr_nonces = 0
+    mcp_tasks = 0
+    if (await session.scalar(text("SELECT to_regclass('mcp_mrtr_nonces')"))) is not None:
+        mcp_mrtr_nonces = _rowcount(
+            await session.execute(
+                _DELETE_MCP_MRTR_NONCES_SQL, {"cutoff": now - MCP_NONCE_SKEW_MARGIN}
+            )
+        )
+    if (await session.scalar(text("SELECT to_regclass('mcp_tasks')"))) is not None:
+        mcp_tasks = _rowcount(await session.execute(_DELETE_MCP_TASKS_SQL, {"cutoff": now}))
+    device_certificates = 0
+    if (await session.scalar(text("SELECT to_regclass('device_certificates')"))) is not None:
+        device_certificates = _rowcount(
+            await session.execute(
+                _DELETE_EXPIRED_DEVICE_CERTS_SQL, {"cutoff": now - DEVICE_CERT_EXPIRED_RETENTION}
+            )
+        )
     deleted_orphans: list[str] = []
     if prune_orphans and store is not None:
         # Two passes: pass 1 deletes orphan `user_firmware` rows (cascading their
@@ -387,5 +418,8 @@ async def sweep(
         artifacts=len(deleted_orphans),
         surface_actions=surface_actions,
         surface_idem=surface_idem,
+        mcp_mrtr_nonces=mcp_mrtr_nonces,
+        mcp_tasks=mcp_tasks,
+        device_certificates=device_certificates,
         orphan_sha256s=tuple(deleted_orphans),
     )

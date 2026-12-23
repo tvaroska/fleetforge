@@ -476,3 +476,279 @@ async def test_device_request_sequence_is_accepted_by_the_store(
         assert first_half + resumed.content == payload
 
     assert observed_methods[1:] == [("GET", None), ("GET", "bytes=30000-")]
+
+
+class TestArtifactMtls:
+    """S-3: optional/required per-device mTLS enforcement on `GET /v1/artifact/{sha}/bin`."""
+
+    @pytest.mark.unit
+    async def test_mtls_off_and_pre_db_rejections(
+        self, app: FastAPI, store: MemoryObjectStore
+    ) -> None:
+        import urllib.parse
+
+        from fleetforge.db.base import get_sessionmaker
+        from fleetforge.tls_ca import (
+            generate_device_csr,
+            generate_root_ca,
+            generate_server_leaf,
+            load_ca_bundle,
+            sign_device_csr,
+        )
+
+        ca_pem, ca_key = generate_root_ca(
+            common_name="Artifact Test CA", now=now_utc() - dt.timedelta(days=30)
+        )
+        other_ca_pem, other_ca_key = generate_root_ca(common_name="Rogue CA")
+        ca = load_ca_bundle(ca_pem, ca_key)
+        other_ca = load_ca_bundle(other_ca_pem, other_ca_key)
+        csr_pem, _ = generate_device_csr("a4cf12b3de01")
+        rogue_cert = sign_device_csr(ca=other_ca, csr_pem=csr_pem, device_id="a4cf12b3de01")
+        expired_cert = sign_device_csr(
+            ca=ca,
+            csr_pem=csr_pem,
+            device_id="a4cf12b3de01",
+            ttl_days=1,
+            now=now_utc() - dt.timedelta(days=5),
+        )
+        server_pem, _ = generate_server_leaf(
+            ca_cert_pem=ca_pem, ca_key_pem=ca_key, hosts=["a4cf12b3de01"]
+        )
+        valid_cert = sign_device_csr(ca=ca, csr_pem=csr_pem, device_id="a4cf12b3de01")
+
+        db_calls = 0
+
+        def _forbid_db() -> object:
+            nonlocal db_calls
+            db_calls += 1
+            raise AssertionError("DB must not be touched")
+
+        app.dependency_overrides[get_sessionmaker] = _forbid_db
+        target = path_and_query(url_for())
+        proxy_secret = "proxy-secret-test-value"
+
+        # Missing proxy secret or CA -> 503 before store.
+        app.dependency_overrides[get_settings] = lambda: settings_for_tests(
+            mtls_artifact_mode="required", mtls_ca_cert_pem=ca_pem, mtls_proxy_secret=None
+        )
+        assert (await get(app, target)).status_code == 503
+        app.dependency_overrides[get_settings] = lambda: settings_for_tests(
+            mtls_artifact_mode="required", mtls_ca_cert_pem=None, mtls_proxy_secret=proxy_secret
+        )
+        assert (await get(app, target)).status_code == 503
+
+        # Required mode: bad/missing proxy token, missing cert, proto=http, wrong CA, expired,
+        # CA cert, and serverAuth-only cert all fail 403 with zero DB and zero store calls.
+        app.dependency_overrides[get_settings] = lambda: settings_for_tests(
+            mtls_artifact_mode="required", mtls_ca_cert_pem=ca_pem, mtls_proxy_secret=proxy_secret
+        )
+        assert (await get(app, target)).status_code == 403
+        assert (
+            await get(
+                app,
+                target,
+                headers={
+                    "X-FF-MTLS-Proxy-Token": "wrong",
+                    "X-SSL-Client-Verify": "SUCCESS",
+                    "X-SSL-Client-Cert": urllib.parse.quote(valid_cert.cert_pem),
+                },
+            )
+        ).status_code == 403
+        assert (
+            await get(
+                app,
+                target,
+                headers={"X-FF-MTLS-Proxy-Token": proxy_secret, "X-SSL-Client-Verify": "NONE"},
+            )
+        ).status_code == 403
+        assert (
+            await get(
+                app,
+                f"{target}&proto=http",
+                headers={
+                    "X-FF-MTLS-Proxy-Token": proxy_secret,
+                    "X-SSL-Client-Verify": "SUCCESS",
+                    "X-SSL-Client-Cert": urllib.parse.quote(valid_cert.cert_pem),
+                },
+            )
+        ).status_code == 403
+        for bad_pem in (rogue_cert.cert_pem, expired_cert.cert_pem, ca_pem, server_pem):
+            resp = await get(
+                app,
+                target,
+                headers={
+                    "X-FF-MTLS-Proxy-Token": proxy_secret,
+                    "X-SSL-Client-Verify": "SUCCESS",
+                    "X-SSL-Client-Cert": urllib.parse.quote(bad_pem),
+                },
+            )
+            assert resp.status_code == 403
+        assert store.signed_urls == []
+        assert db_calls == 0
+
+        # Optional mode: missing proxy token still rejected; NONE with valid proxy token passes
+        # with zero DB; FAILED verify still rejected.
+        app.dependency_overrides[get_settings] = lambda: settings_for_tests(
+            mtls_artifact_mode="optional", mtls_ca_cert_pem=ca_pem, mtls_proxy_secret=proxy_secret
+        )
+        assert (await get(app, target)).status_code == 403
+        assert (
+            await get(
+                app,
+                target,
+                headers={
+                    "X-FF-MTLS-Proxy-Token": proxy_secret,
+                    "X-SSL-Client-Verify": "FAILED:self signed",
+                },
+            )
+        ).status_code == 403
+        assert store.signed_urls == []
+        ok_opt = await get(
+            app,
+            target,
+            headers={"X-FF-MTLS-Proxy-Token": proxy_secret, "X-SSL-Client-Verify": "NONE"},
+        )
+        assert ok_opt.status_code == 307
+        assert db_calls == 0
+
+        # Off mode: zero DB even with no mTLS headers.
+        app.dependency_overrides[get_settings] = lambda: settings_for_tests(
+            mtls_artifact_mode="off"
+        )
+        assert (await get(app, target)).status_code == 307
+        assert db_calls == 0
+
+        # DB failure during active-cert lookup returns 503.
+        def _broken_db() -> object:
+            raise OSError("db down")
+
+        app.dependency_overrides[get_sessionmaker] = _broken_db
+        app.dependency_overrides[get_settings] = lambda: settings_for_tests(
+            mtls_artifact_mode="required", mtls_ca_cert_pem=ca_pem, mtls_proxy_secret=proxy_secret
+        )
+        store.signed_urls.clear()
+        app.state.artifact_url_cache = SignedUrlCache(ttl_s=TTL_S, refresh_margin_s=MARGIN_S)
+        resp_db = await get(
+            app,
+            target,
+            headers={
+                "X-FF-MTLS-Proxy-Token": proxy_secret,
+                "X-SSL-Client-Verify": "SUCCESS",
+                "X-SSL-Client-Cert": urllib.parse.quote(valid_cert.cert_pem),
+            },
+        )
+        assert resp_db.status_code == 503
+        assert store.signed_urls == []
+
+    @pytest.mark.integration
+    async def test_mtls_required_checks_live_db_revocation_and_decommission(
+        self, app_with_db: FastAPI, clean_tables: None
+    ) -> None:
+        import urllib.parse
+
+        from fleetforge.db.base import get_sessionmaker
+        from fleetforge.db.models import DEFAULT_PROJECT_ID, Device
+        from fleetforge.device_certs import issue_device_certificate, revoke_device_certificate
+        from fleetforge.tls_ca import generate_device_csr, generate_root_ca, load_ca_bundle
+
+        del clean_tables
+        ca_pem, ca_key = generate_root_ca(common_name="PG Artifact CA")
+        ca = load_ca_bundle(ca_pem, ca_key)
+        proxy_secret = "pg-proxy-secret"
+        mem_store = MemoryObjectStore()
+        mem_store.objects[KEY] = b"firmware"
+        app_with_db.dependency_overrides[get_object_store] = lambda: mem_store
+        app_with_db.dependency_overrides[get_settings] = lambda: settings_for_tests(
+            mtls_enabled=True,
+            mtls_ca_cert_pem=ca_pem,
+            mtls_ca_key_pem=ca_key,
+            mtls_artifact_mode="required",
+            mtls_proxy_secret=proxy_secret,
+        )
+        app_with_db.state.artifact_url_cache = SignedUrlCache(
+            ttl_s=TTL_S, refresh_margin_s=MARGIN_S
+        )
+        sm = app_with_db.dependency_overrides[get_sessionmaker]()
+        now = now_utc()
+        dev_id = "a4cf12b3de55"
+        csr1, _ = generate_device_csr(dev_id)
+        csr2, _ = generate_device_csr(dev_id)
+        async with sm() as session:
+            session.add(
+                Device(
+                    device_id=dev_id,
+                    project_id=DEFAULT_PROJECT_ID,
+                    platform_type="esp32s3",
+                    link_type="wifi",
+                    power_class="always_on",
+                    enrolled_at=now,
+                )
+            )
+            await session.flush()
+            _, cert1, _ = await issue_device_certificate(
+                session,
+                ca=ca,
+                device_id=dev_id,
+                project_id=DEFAULT_PROJECT_ID,
+                csr_pem=csr1,
+                ttl_days=30,
+                issued_by="test",
+                now=now,
+            )
+            _, cert2, _ = await issue_device_certificate(
+                session,
+                ca=ca,
+                device_id=dev_id,
+                project_id=DEFAULT_PROJECT_ID,
+                csr_pem=csr2,
+                ttl_days=30,
+                issued_by="test",
+                now=now,
+            )
+            await session.commit()
+
+        target = path_and_query(url_for())
+        hdrs1 = {
+            "X-FF-MTLS-Proxy-Token": proxy_secret,
+            "X-SSL-Client-Verify": "SUCCESS",
+            "X-SSL-Client-Cert": urllib.parse.quote(cert1.cert_pem),
+        }
+        hdrs2 = {
+            "X-FF-MTLS-Proxy-Token": proxy_secret,
+            "X-SSL-Client-Verify": "SUCCESS",
+            "X-SSL-Client-Cert": urllib.parse.quote(cert2.cert_pem),
+        }
+        assert (await get(app_with_db, target, headers=hdrs1)).status_code == 307
+        assert len(mem_store.signed_urls) == 1
+
+        # Revoke cert1 -> immediately 403, cert2 still 307.
+        async with sm() as session:
+            await revoke_device_certificate(
+                session,
+                device_id=dev_id,
+                project_id=DEFAULT_PROJECT_ID,
+                serial_hex=cert1.serial_hex,
+                reason="key_compromise",
+                now=now_utc(),
+            )
+            await session.commit()
+        mem_store.signed_urls.clear()
+        app_with_db.state.artifact_url_cache = SignedUrlCache(
+            ttl_s=TTL_S, refresh_margin_s=MARGIN_S
+        )
+        assert (await get(app_with_db, target, headers=hdrs1)).status_code == 403
+        assert mem_store.signed_urls == []
+        assert (await get(app_with_db, target, headers=hdrs2)).status_code == 307
+
+        # Decommission device -> cert2 also immediately 403 even without row-level revoke.
+        async with sm() as session:
+            dev = await session.get(Device, dev_id)
+            assert dev is not None
+            dev.decommissioned_at = now_utc()
+            await session.commit()
+        mem_store.signed_urls.clear()
+        app_with_db.state.artifact_url_cache = SignedUrlCache(
+            ttl_s=TTL_S, refresh_margin_s=MARGIN_S
+        )
+        assert (await get(app_with_db, target, headers=hdrs2)).status_code == 403
+        assert mem_store.signed_urls == []

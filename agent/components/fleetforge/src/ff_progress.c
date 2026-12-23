@@ -18,6 +18,7 @@
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "ff_cfg_internal.h"
 #include "ff_identity_internal.h"
 #include "ff_time_internal.h"
 
@@ -131,11 +132,13 @@ static bool post_one(const char *stage, const char *detail)
     }
     int body_len = (int)strlen(body);
 
+    const char *ca_pem = ff_cfg_ca_pem();
     esp_http_client_config_t config = {
         .url = s_state.url,
         .method = HTTP_METHOD_POST,
         .timeout_ms = PROGRESS_TIMEOUT_MS,
-        .crt_bundle_attach = esp_crt_bundle_attach,
+        .cert_pem = ca_pem,
+        .crt_bundle_attach = ca_pem != NULL ? NULL : esp_crt_bundle_attach,
         .disable_auto_redirect = true,
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);

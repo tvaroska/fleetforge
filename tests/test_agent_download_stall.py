@@ -344,6 +344,9 @@ typedef struct {{
 typedef struct {{
     const char *url;
     int method;
+    const char *cert_pem;
+    const char *client_cert_pem;
+    const char *client_key_pem;
     void *crt_bundle_attach;
     int timeout_ms;
     bool keep_alive_enable;
@@ -362,6 +365,10 @@ typedef struct {{
 typedef mock_http_t *esp_http_client_handle_t;
 
 static void *esp_crt_bundle_attach = NULL;
+static const char *ff_cfg_ca_pem(void) {{ return NULL; }}
+static const char *ff_cfg_api_base(void) {{ return NULL; }}
+static bool ff_cfg_same_origin(const char *a, const char *b) {{ (void)a; (void)b; return false; }}
+static bool ff_store_load_mtls(const char **c, const char **k) {{ *c = NULL; *k = NULL; return false; }}
 static const uint8_t *g_src = NULL;
 static size_t g_src_len = 0;
 static uint8_t g_written[16384];
@@ -636,7 +643,8 @@ typedef struct {{
     char type[32]; ff_cargo_write_fn_t write_cb; ff_cargo_finish_fn_t finish_cb; void *ctx;
 }} ff_cargo_handler_t;
 typedef struct {{
-    const char *url; int method; void *crt_bundle_attach; int timeout_ms;
+    const char *url; int method; const char *cert_pem; const char *client_cert_pem;
+    const char *client_key_pem; void *crt_bundle_attach; int timeout_ms;
     bool keep_alive_enable; int buffer_size; int buffer_size_tx;
 }} esp_http_client_config_t;
 typedef struct {{ int dummy; }} mock_http_t;
@@ -644,6 +652,10 @@ typedef mock_http_t *esp_http_client_handle_t;
 typedef struct {{ int dummy; }} mbedtls_sha256_context;
 
 static void *esp_crt_bundle_attach = NULL;
+static const char *ff_cfg_ca_pem(void) {{ return NULL; }}
+static const char *ff_cfg_api_base(void) {{ return NULL; }}
+static bool ff_cfg_same_origin(const char *a, const char *b) {{ (void)a; (void)b; return false; }}
+static bool ff_store_load_mtls(const char **c, const char **k) {{ *c = NULL; *k = NULL; return false; }}
 static mock_http_t g_client;
 static int g_mode = 0; /* 0=stall, 1=oversize */
 static int64_t g_clock_us = 0;

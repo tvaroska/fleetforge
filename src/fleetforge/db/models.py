@@ -8,6 +8,7 @@ from fleetforge.db.models_artifacts import ArtifactType as ArtifactType
 from fleetforge.db.models_artifacts import ArtifactVersion as ArtifactVersion
 from fleetforge.db.models_artifacts import Build as Build
 from fleetforge.db.models_artifacts import BuildJob as BuildJob
+from fleetforge.db.models_certs import DeviceCertificate as DeviceCertificate
 from fleetforge.db.models_core import _DEFAULT_PROJECT_UUID_SQL as _DEFAULT_PROJECT_UUID_SQL
 from fleetforge.db.models_core import DEFAULT_PROJECT_ID as DEFAULT_PROJECT_ID
 from fleetforge.db.models_core import DEFAULT_PROJECT_SLUG as DEFAULT_PROJECT_SLUG
@@ -34,6 +35,8 @@ from fleetforge.db.models_devices import LinkType as LinkType
 from fleetforge.db.models_devices import PartitionProfile as PartitionProfile
 from fleetforge.db.models_devices import PowerClass as PowerClass
 from fleetforge.db.models_devices import ProgressStage as ProgressStage
+from fleetforge.db.models_mcp import McpMrtrNonce as McpMrtrNonce
+from fleetforge.db.models_mcp import McpTask as McpTask
 from fleetforge.db.models_rollouts import TERMINAL_DEPLOY_STATES as TERMINAL_DEPLOY_STATES
 from fleetforge.db.models_rollouts import DeployEvent as DeployEvent
 from fleetforge.db.models_rollouts import DeployPolicy as DeployPolicy
@@ -65,6 +68,7 @@ __all__ = [
     "DeployPolicyRun",
     "DeployState",
     "Device",
+    "DeviceCertificate",
     "DeviceCommand",
     "DeviceFault",
     "DeviceGroup",
@@ -76,6 +80,8 @@ __all__ = [
     "EnrollmentToken",
     "GatewayRelayState",
     "LinkType",
+    "McpMrtrNonce",
+    "McpTask",
     "PartitionProfile",
     "PowerClass",
     "ProgressStage",

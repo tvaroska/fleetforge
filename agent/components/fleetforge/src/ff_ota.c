@@ -30,8 +30,10 @@
 #include "esp_partition.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "ff_cfg_internal.h"
 #include "ff_mqtt_internal.h"
 #include "ff_safe_window_internal.h"
+#include "ff_store_internal.h"
 #include "ff_txn.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -280,9 +282,18 @@ static void ota_task(void *arg)
         goto done;
     }
 
+    const char *ca_pem = ff_cfg_ca_pem();
+    const char *client_cert = NULL;
+    const char *client_key = NULL;
+    if (ff_cfg_same_origin(ff_cfg_api_base(), resolved)) {
+        (void)ff_store_load_mtls(&client_cert, &client_key);
+    }
     esp_http_client_config_t http = {
         .url = resolved,
-        .crt_bundle_attach = esp_crt_bundle_attach,
+        .cert_pem = ca_pem,
+        .client_cert_pem = client_cert,
+        .client_key_pem = client_key,
+        .crt_bundle_attach = ca_pem != NULL ? NULL : esp_crt_bundle_attach,
         .timeout_ms = OTA_HTTP_TIMEOUT_MS,
         .keep_alive_enable = true,
         .buffer_size = OTA_HTTP_RX_BUFFER,

@@ -1,0 +1,338 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (state) (fleetforge_devices_total{project=~\"$project\",state=~\"online|offline|safe_mode|decommissioned\"})",
+          "legendFormat": "{{state}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Fleet Online / Offline / Safe Mode",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "max": 100,
+          "min": 0,
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 8,
+        "y": 0
+      },
+      "id": 2,
+      "targets": [
+        {
+          "expr": "(sum(fleetforge_deploy_confirms_total{job=\"fleetforge-api\",project=~\"$project\"}) + sum(fleetforge_deploy_rollbacks_total{job=\"fleetforge-api\",project=~\"$project\"})) / (sum(fleetforge_deploy_outcomes_total{job=\"fleetforge-api\",project=~\"$project\",outcome=~\"confirmed|rolled_back|failed\"}) > 0) * 100",
+          "legendFormat": "Fleet Safety %",
+          "refId": "A"
+        }
+      ],
+      "title": "Fleet Safety %",
+      "type": "gauge"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 16,
+        "y": 0
+      },
+      "id": 3,
+      "targets": [
+        {
+          "expr": "sum by (project) (fleetforge_open_rollouts{project=~\"$project\"})",
+          "legendFormat": "{{project}} open rollouts",
+          "refId": "A"
+        },
+        {
+          "expr": "fleetforge_ingestor_up",
+          "legendFormat": "ingestor_up",
+          "refId": "B"
+        }
+      ],
+      "title": "Open Rollouts & Ingestor Status",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      },
+      "id": 4,
+      "targets": [
+        {
+          "expr": "sum by (project) (fleetforge_deploy_confirms_total{job=\"fleetforge-api\",project=~\"$project\"})",
+          "legendFormat": "{{project}} confirmed",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (project) (fleetforge_deploy_rollbacks_total{job=\"fleetforge-api\",project=~\"$project\"})",
+          "legendFormat": "{{project}} rolled_back",
+          "refId": "B"
+        },
+        {
+          "expr": "sum by (project, outcome) (fleetforge_deploy_outcomes_total{job=\"fleetforge-api\",project=~\"$project\"})",
+          "legendFormat": "{{project}} {{outcome}}",
+          "refId": "C"
+        }
+      ],
+      "title": "Deploy Confirms vs Rollbacks",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      },
+      "id": 5,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, project) (fleetforge_wave_latency_seconds_bucket{project=~\"$project\"}))",
+          "legendFormat": "{{project}} p50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, project) (fleetforge_wave_latency_seconds_bucket{project=~\"$project\"}))",
+          "legendFormat": "{{project}} p95",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, project) (fleetforge_wave_latency_seconds_bucket{project=~\"$project\"}))",
+          "legendFormat": "{{project}} p99",
+          "refId": "C"
+        }
+      ],
+      "title": "Wave Latency (p50 / p95 / p99)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 14
+      },
+      "id": 6,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(fleetforge_broker_lag_seconds_bucket[5m])))",
+          "legendFormat": "broker lag p95",
+          "refId": "A"
+        },
+        {
+          "expr": "fleetforge_broker_lag_last_seconds",
+          "legendFormat": "{{channel}} last",
+          "refId": "B"
+        },
+        {
+          "expr": "fleetforge_last_heartbeat_age_seconds{job=\"fleetforge-api\",project=~\"$project\"}",
+          "legendFormat": "{{project}} last heartbeat age",
+          "refId": "C"
+        },
+        {
+          "expr": "time() - (fleetforge_ingestor_last_message_timestamp_seconds{job=\"fleetforge-ingestor\"} > 0)",
+          "legendFormat": "seconds since last message",
+          "refId": "D"
+        }
+      ],
+      "title": "Broker Lag (p95 / Last) & Heartbeat Age",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 14
+      },
+      "id": 7,
+      "targets": [
+        {
+          "expr": "sum by (channel, outcome) (rate(fleetforge_ingest_messages_total[5m]))",
+          "legendFormat": "{{channel}} ({{outcome}})",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (channel) (rate(fleetforge_ingest_messages_total{outcome=~\"rate_limited|dropped\"}[5m]))",
+          "legendFormat": "{{channel}} dropped/rate_limited",
+          "refId": "B"
+        }
+      ],
+      "title": "Ingest Throughput & Rate-Limited / Dropped",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 22
+      },
+      "id": 8,
+      "targets": [
+        {
+          "expr": "fleetforge_device_telemetry{job=\"fleetforge-api\",project=~\"$project\",metric=~\"[a-z][a-z0-9_]{0,30}\"}",
+          "legendFormat": "{{project}}/{{device_id}} {{metric}}",
+          "refId": "A"
+        },
+        {
+          "expr": "fleetforge_telemetry_series_dropped_total",
+          "legendFormat": "{{job}} series dropped",
+          "refId": "B"
+        },
+        {
+          "expr": "fleetforge_telemetry_rejected_total",
+          "legendFormat": "{{job}} samples rejected",
+          "refId": "C"
+        }
+      ],
+      "title": "Device Telemetry ([a-z][a-z0-9_]{0,30}) & Cardinality Guards",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["fleetforge", "ota", "prometheus"],
+  "templating": {
+    "list": [
+      {
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": ".*"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "definition": "label_values(fleetforge_devices_total, project)",
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "name": "project",
+        "query": {
+          "query": "label_values(fleetforge_devices_total, project)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "title": "Fleetforge OTA & Fleet Health",
+  "uid": "fleetforge-ota",
+  "version": 1
+}

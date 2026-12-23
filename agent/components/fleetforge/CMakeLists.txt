@@ -55,6 +55,8 @@ idf_component_register(SRCS "src/ff_cfg.c"
                             "src/ff_mqtt_rx.c"
                             "src/ff_net.c"
                             "src/ff_net_openeth.c"
+                            "src/ff_net_softap.c"
+                            "src/ff_net_softap_http.c"
                             "src/ff_net_wifi.c"
                             "src/ff_net_wifi_improv.c"
                             "src/ff_ota.c"
@@ -79,6 +81,7 @@ idf_component_register(SRCS "src/ff_cfg.c"
                                      esp_wifi
                                      esp-tls
                                      esp_http_client
+                                     esp_http_server
                                      esp_https_ota
                                      esp_partition
                                      spi_flash
@@ -132,4 +135,7 @@ if(FF_OTA_PRODUCTION_BUILD OR CONFIG_FF_OTA_PRODUCTION_BUILD)
             message(FATAL_ERROR "FF_OTA_PRODUCTION_BUILD refuses committed development signing keys in ${_pem_slot}")
         endif()
     endforeach()
+    if(_ff_prod_primary STREQUAL _ff_prod_secondary)
+        message(FATAL_ERROR "FF_OTA_PRODUCTION_BUILD requires distinct primary and secondary signing public keys")
+    endif()
 endif()

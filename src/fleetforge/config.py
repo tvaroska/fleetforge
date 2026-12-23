@@ -348,6 +348,31 @@ class Settings(BaseSettings):
     # `> 256 MiB` floor for `FF_SURFACES_ENABLED=true`; defaults to cgroup detection.
     api_memory_limit_mib: int | None = Field(default=None, ge=1)
 
+    # Optional per-device X.509 mTLS (`S-3`). Off by default so password/HMAC-only
+    # deployments never touch `device_certificates` on artifact downloads.
+    mtls_enabled: bool = False
+    mtls_ca_cert_pem: str | None = None
+    mtls_ca_key_pem: str | None = None
+    mtls_cert_ttl_days: int = Field(default=90, ge=1, le=3650)
+    mtls_crl_ttl_hours: int = Field(default=24, ge=1, le=8760)
+    mtls_crl_path: str | None = None
+    mtls_artifact_mode: Literal["off", "optional", "required"] = "off"
+    mtls_proxy_secret: str | None = None
+
+    # Authenticated Prometheus `/metrics` exposition (`P-1`).
+    metrics_bearer_token: str | None = None
+    ingestor_metrics_host: str = "127.0.0.1"
+    ingestor_metrics_port: int = Field(default=0, ge=0, le=65535)
+    metrics_telemetry_max_series: int = Field(default=2000, ge=1, le=50_000)
+
+    # Opt-in stateless MCP `2026-07-28` operator adapter (`P-2`).
+    ff_mcp_enabled: bool = False
+    mcp_mrtr_secret: str | None = None
+    mcp_mrtr_ttl_s: int = Field(default=300, ge=30, le=900)
+    mcp_task_ttl_s: int = Field(default=86_400, ge=60, le=604_800)
+    mcp_max_body_bytes: int = Field(default=65_536, ge=1024, le=1_048_576)
+    mcp_rate_limit_per_token: int = Field(default=120, ge=1, le=10_000)
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

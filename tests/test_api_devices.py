@@ -847,3 +847,307 @@ async def test_delete_device_alias_and_broker_failure_returns_503(
             headers={"Authorization": f"Bearer {token}"},
         )
     assert ok.status_code == 204
+
+
+@pytest.mark.integration
+async def test_device_mtls_enroll_rotate_revoke_rbac_and_auto_revocation(
+    admin_app: FastAPI, clean_tables: None, tmp_path: Any
+) -> None:
+    """S-3: CSR enrollment, rotation, device self-rotation, RBAC, CRL, and auto-revocation."""
+    import base64
+    from pathlib import Path
+
+    from cryptography import x509
+
+    from fleetforge.api.deps import get_sessionmaker, get_settings
+    from fleetforge.auth.tokens import ADMIN_TOKEN_PREFIX, issue_token
+    from fleetforge.db.models import AdminToken, ProjectMember, ProjectRole, User
+    from fleetforge.tls_ca import generate_device_csr, generate_root_ca
+
+    del clean_tables
+    ca_pem, ca_key = generate_root_ca(common_name="Fleet mTLS CA")
+    crl_path = Path(tmp_path) / "crl.pem"
+    admin_app.dependency_overrides[get_broker_provisioner] = lambda: RecordingProvisioner()
+    admin_app.dependency_overrides[get_command_publisher] = lambda: FakeCommandPublisher()
+    admin_token = await login_admin(admin_app)
+    admin_hdr = {"Authorization": f"Bearer {admin_token}"}
+
+    async def _mint_enroll(project: str | None = None) -> str:
+        qs = f"?project={project}" if project else ""
+        async with client_for(admin_app) as c:
+            r = await c.post(f"/v1/enrollment-tokens{qs}", headers=admin_hdr, json={})
+        assert r.status_code == 201, r.text
+        return str(r.json()["token"])
+
+    def _enroll_body(tok: str, dev_id: str, csr_pem: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "token": tok,
+            "device_id": dev_id,
+            "platform_type": "esp32s3",
+            "link_type": "wifi",
+            "power_class": "always_on",
+        }
+        if csr_pem is not None:
+            payload["csr_pem"] = csr_pem
+        return payload
+
+    def _crl_serials(pem_bytes: bytes) -> set[str]:
+        crl = x509.load_pem_x509_crl(pem_bytes)
+        return {f"{entry.serial_number:x}" for entry in crl}
+
+    dev_id = "a4cf12b3de61"
+    csr1, _ = generate_device_csr(dev_id)
+    et1 = await _mint_enroll()
+
+    # Unauthenticated caller cannot probe mTLS config (401, not 503).
+    async with client_for(admin_app) as client:
+        unauth = await client.post(
+            "/v1/enroll", json=_enroll_body("ffe_00000000000000000000000000000000", dev_id, csr1)
+        )
+        assert unauth.status_code == 401
+
+        # mTLS disabled -> 503 and does NOT burn the single-use token.
+        disabled = await client.post("/v1/enroll", json=_enroll_body(et1, dev_id, csr1))
+        assert disabled.status_code == 503
+
+        # Enable mTLS with CRL path.
+        admin_app.dependency_overrides[get_settings] = lambda: settings_for_tests(
+            mtls_enabled=True,
+            mtls_ca_cert_pem=ca_pem,
+            mtls_ca_key_pem=ca_key,
+            mtls_cert_ttl_days=30,
+            mtls_crl_path=str(crl_path),
+        )
+
+        # Bad CSR -> 400 and still does NOT burn the single-use token.
+        bad_csr = await client.post("/v1/enroll", json=_enroll_body(et1, dev_id, "not-a-csr"))
+        assert bad_csr.status_code == 400
+
+        # Valid CSR succeeds with same token and returns additive mTLS fields.
+        enr = await client.post("/v1/enroll", json=_enroll_body(et1, dev_id, csr1))
+        assert enr.status_code == 200, enr.text
+        enr_data = enr.json()
+        assert enr_data["ca_cert_pem"] == ca_pem
+        serial1 = str(enr_data["cert_serial"])
+        mqtt_pw = str(enr_data["mqtt_password"])
+        assert "BEGIN CERTIFICATE" in enr_data["client_cert_pem"]
+
+        # Operator rotate: ttl_days > MTLS_CERT_TTL_DAYS rejected; valid rotate revokes serial1.
+        csr2, _ = generate_device_csr(dev_id)
+        too_long = await client.post(
+            f"/v1/devices/{dev_id}/certs/rotate",
+            headers=admin_hdr,
+            json={"csr_pem": csr2, "ttl_days": 365},
+        )
+        assert too_long.status_code == 400
+
+        rot = await client.post(
+            f"/v1/devices/{dev_id}/certs/rotate",
+            headers=admin_hdr,
+            json={"csr_pem": csr2, "revoke_previous": True, "ttl_days": 15},
+        )
+        assert rot.status_code == 201, rot.text
+        serial2 = str(rot.json()["serial_hex"])
+        assert rot.json()["revoked_previous_count"] == 1
+        assert serial1 in _crl_serials(crl_path.read_bytes())
+
+        # Device-initiated self-rotate via HTTP Basic.
+        csr3, _ = generate_device_csr(dev_id)
+        bad_basic = base64.b64encode(f"{dev_id}:wrong".encode()).decode("ascii")
+        assert (
+            await client.post(
+                "/v1/device-certs/rotate",
+                headers={"Authorization": f"Basic {bad_basic}"},
+                json={"csr_pem": csr3},
+            )
+        ).status_code == 401
+        good_basic = base64.b64encode(f"{dev_id}:{mqtt_pw}".encode()).decode("ascii")
+        self_rot = await client.post(
+            "/v1/device-certs/rotate",
+            headers={"Authorization": f"Basic {good_basic}"},
+            json={"csr_pem": csr3, "revoke_previous": False},
+        )
+        assert self_rot.status_code == 201, self_rot.text
+        serial3 = str(self_rot.json()["serial_hex"])
+        assert self_rot.json()["revoked_previous_count"] == 0
+
+        # 3rd concurrent active cert with revoke_previous=False is rejected (409).
+        csr_extra, _ = generate_device_csr(dev_id)
+        cap_resp = await client.post(
+            f"/v1/devices/{dev_id}/certs/rotate",
+            headers=admin_hdr,
+            json={"csr_pem": csr_extra, "revoke_previous": False},
+        )
+        assert cap_resp.status_code == 409, cap_resp.text
+
+        # Explicit revoke is idempotent, reports CRL publish, and invalidates Basic on key_compromise.
+        rev1 = await client.post(
+            f"/v1/devices/{dev_id}/certs/{serial2}/revoke",
+            headers=admin_hdr,
+            json={"reason": "key_compromise"},
+        )
+        assert rev1.status_code == 200, rev1.text
+        assert rev1.headers["x-ff-crl-published"] == "true"
+        assert rev1.json()["revoked_reason"] == "key_compromise"
+        rev2 = await client.post(
+            f"/v1/devices/{dev_id}/certs/{serial2}/revoke",
+            headers=admin_hdr,
+            json={"reason": "superseded"},
+        )
+        assert rev2.status_code == 200
+        assert rev2.json()["revoked_reason"] == "key_compromise"
+        assert {serial1, serial2} <= _crl_serials(crl_path.read_bytes())
+        post_comp = await client.post(
+            "/v1/device-certs/rotate",
+            headers={"Authorization": f"Basic {good_basic}"},
+            json={"csr_pem": csr_extra},
+        )
+        assert post_comp.status_code == 401
+
+        # List certs and check CA/CRL endpoints + RBAC (non-superadmin & cross-project).
+        listed = await client.get(f"/v1/devices/{dev_id}/certs", headers=admin_hdr)
+        assert listed.status_code == 200
+        certs_json = listed.json()["certificates"]
+        assert len(certs_json) == 3
+        for item in certs_json:
+            issued_by = item["issued_by"]
+            assert issued_by is not None
+            assert not issued_by.startswith(("token:", "enroll:"))
+
+        sm = admin_app.dependency_overrides[get_sessionmaker]()
+        non_sa_tok = issue_token(ADMIN_TOKEN_PREFIX)
+        pinned_tok = issue_token(ADMIN_TOKEN_PREFIX)
+        deploy_tok = issue_token(ADMIN_TOKEN_PREFIX)
+        async with sm() as session:
+            beta = Project(slug="beta-mtls", name="Beta mTLS")
+            user = User(username="beta-owner", password_hash="unused", is_superadmin=False)
+            session.add_all([beta, user])
+            await session.flush()
+            session.add(ProjectMember(project_id=beta.id, user_id=user.id, role=ProjectRole.OWNER))
+            session.add_all(
+                [
+                    AdminToken(
+                        id=non_sa_tok.token_id,
+                        name="non-sa",
+                        secret_hash=non_sa_tok.secret_hash,
+                        subject="beta-owner",
+                        user_id=user.id,
+                        scopes=["admin"],
+                    ),
+                    AdminToken(
+                        id=pinned_tok.token_id,
+                        name="beta-pinned",
+                        secret_hash=pinned_tok.secret_hash,
+                        subject="ci-beta",
+                        project_id=beta.id,
+                        scopes=["admin"],
+                    ),
+                    AdminToken(
+                        id=deploy_tok.token_id,
+                        name="beta-deploy",
+                        secret_hash=deploy_tok.secret_hash,
+                        subject="ci-beta-deploy",
+                        project_id=beta.id,
+                        scopes=["read", "deploy"],
+                    ),
+                ]
+            )
+            await session.commit()
+
+        for hdr in (
+            {"Authorization": f"Bearer {non_sa_tok.token}"},
+            {"Authorization": f"Bearer {pinned_tok.token}"},
+        ):
+            assert (await client.get(f"/v1/devices/{dev_id}/certs", headers=hdr)).status_code == 404
+            assert (await client.get("/v1/mtls/crl.pem", headers=hdr)).status_code == 403
+            ca_resp = await client.get("/v1/mtls/ca.pem", headers=hdr)
+            assert ca_resp.status_code == 200
+            assert ca_resp.text == ca_pem
+
+        crl_resp = await client.get("/v1/mtls/crl.pem", headers=admin_hdr)
+        assert crl_resp.status_code == 200
+        assert {serial1, serial2} <= _crl_serials(crl_resp.content)
+
+        # Project transfer auto-revokes serial3 and updates CRL.
+        xfer = await client.patch(
+            f"/v1/devices/{dev_id}", headers=admin_hdr, json={"project": "beta-mtls"}
+        )
+        assert xfer.status_code == 200, xfer.text
+        assert serial3 in _crl_serials(crl_path.read_bytes())
+
+        # Issue serial4 in beta-mtls, then re-enroll without CSR -> auto-revokes serial4.
+        csr4, _ = generate_device_csr(dev_id)
+        deploy_hdr = {"Authorization": f"Bearer {deploy_tok.token}"}
+        assert (
+            await client.get(f"/v1/devices/{dev_id}/certs", headers=deploy_hdr)
+        ).status_code == 200
+        assert (
+            await client.post(
+                f"/v1/devices/{dev_id}/certs/rotate",
+                headers=deploy_hdr,
+                json={"csr_pem": csr4},
+            )
+        ).status_code == 403
+        rot4 = await client.post(
+            f"/v1/devices/{dev_id}/certs/rotate", headers=admin_hdr, json={"csr_pem": csr4}
+        )
+        assert rot4.status_code == 201
+        serial4 = str(rot4.json()["serial_hex"])
+        et2 = await _mint_enroll(project="beta-mtls")
+        reenr = await client.post("/v1/enroll", json=_enroll_body(et2, dev_id))
+        assert reenr.status_code == 200, reenr.text
+        assert set(reenr.json()) == {"device_id", "mqtt_username", "mqtt_password"}
+        assert serial4 in _crl_serials(crl_path.read_bytes())
+
+        # Issue serial5, then decommission -> auto-revokes serial5 and updates CRL.
+        csr5, _ = generate_device_csr(dev_id)
+        rot5 = await client.post(
+            f"/v1/devices/{dev_id}/certs/rotate", headers=admin_hdr, json={"csr_pem": csr5}
+        )
+        assert rot5.status_code == 201
+        serial5 = str(rot5.json()["serial_hex"])
+        decom = await client.post(f"/v1/devices/{dev_id}/decommission", headers=admin_hdr)
+        assert decom.status_code == 200, decom.text
+        assert {serial1, serial2, serial3, serial4, serial5} <= _crl_serials(crl_path.read_bytes())
+
+        # CRL publish failure (path is a directory -> CrlPublishError -> rollback) must not
+        # expire caller ORM rows or turn committed revoke/transfer/decommission into 500s.
+        admin_app.dependency_overrides[get_settings] = lambda: settings_for_tests(
+            mtls_enabled=True,
+            mtls_ca_cert_pem=ca_pem,
+            mtls_ca_key_pem=ca_key,
+            mtls_cert_ttl_days=30,
+            mtls_crl_path=str(tmp_path),
+        )
+        dev2 = "a4cf12b3de62"
+        csr_f1, _ = generate_device_csr(dev2)
+        et_f = await _mint_enroll()
+        enr_f = await client.post("/v1/enroll", json=_enroll_body(et_f, dev2, csr_f1))
+        assert enr_f.status_code == 200, enr_f.text
+        rev_fail = await client.post(
+            f"/v1/devices/{dev2}/certs/{enr_f.json()['cert_serial']}/revoke",
+            headers=admin_hdr,
+            json={"reason": "superseded"},
+        )
+        assert rev_fail.status_code == 200, rev_fail.text
+        assert rev_fail.headers["x-ff-crl-published"] == "false"
+
+        csr_f2, _ = generate_device_csr(dev2)
+        assert (
+            await client.post(
+                f"/v1/devices/{dev2}/certs/rotate", headers=admin_hdr, json={"csr_pem": csr_f2}
+            )
+        ).status_code == 201
+        xfer_fail = await client.patch(
+            f"/v1/devices/{dev2}", headers=admin_hdr, json={"project": "beta-mtls"}
+        )
+        assert xfer_fail.status_code == 200, xfer_fail.text
+
+        csr_f3, _ = generate_device_csr(dev2)
+        assert (
+            await client.post(
+                f"/v1/devices/{dev2}/certs/rotate", headers=admin_hdr, json={"csr_pem": csr_f3}
+            )
+        ).status_code == 201
+        decom_fail = await client.post(f"/v1/devices/{dev2}/decommission", headers=admin_hdr)
+        assert decom_fail.status_code == 200, decom_fail.text

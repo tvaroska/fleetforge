@@ -46,6 +46,7 @@ ARG FF_FAULT_TEST=
 # OFF unless explicitly asked for. `=1` appends agent/sdkconfig.debug (heap poisoning +
 # stack canaries, M2 F-4) for debug and QEMU R9 simulation runs only.
 ARG FF_DEBUG_CHECKS=0
+ARG FF_SECURE_BOOT_V2=0
 ARG FF_OTA_PRODUCTION_BUILD=0
 ARG FF_OTA_SIGNING_PUBKEY_PRIMARY_PEM=""
 ARG FF_OTA_SIGNING_PUBKEY_SECONDARY_PEM=""
@@ -64,8 +65,18 @@ RUN . $IDF_PATH/export.sh \
       && KEY_CMAKE_ARGS+=(-DFF_OTA_SIGNING_PUBKEY_PRIMARY_FILE=/tmp/ff_ota_keys/primary.pem -DFF_OTA_SIGNING_PUBKEY_SECONDARY_FILE=/tmp/ff_ota_keys/secondary.pem); \
     fi \
  && SDKCONFIG_FILES="sdkconfig.defaults;sdkconfig.defaults.${IDF_TARGET}" \
+ && PARTITIONS_FILE="partitions.csv" \
+ && MANIFEST_SB_FLAGS=() \
  && if [[ "${FF_DEBUG_CHECKS}" == "1" ]]; then \
       SDKCONFIG_FILES="${SDKCONFIG_FILES};sdkconfig.debug"; \
+    fi \
+ && if [[ "${FF_SECURE_BOOT_V2}" == "1" ]]; then \
+      SDKCONFIG_FILES="${SDKCONFIG_FILES};sdkconfig.secureboot"; \
+      if [[ -f "sdkconfig.secureboot.${IDF_TARGET}" ]]; then \
+        SDKCONFIG_FILES="${SDKCONFIG_FILES};sdkconfig.secureboot.${IDF_TARGET}"; \
+      fi; \
+      PARTITIONS_FILE="partitions.secureboot.csv"; \
+      MANIFEST_SB_FLAGS+=(--secure-boot-v2 --partition-layout ab-4m-sb2-v1); \
     fi \
  && idf.py -B build -DIDF_TARGET=${IDF_TARGET} \
       -DSDKCONFIG_DEFAULTS="${SDKCONFIG_FILES}" \
@@ -76,8 +87,9 @@ RUN . $IDF_PATH/export.sh \
       "${KEY_CMAKE_ARGS[@]}" \
       build \
  && python3 tools/make_manifest.py \
-      --build-dir build --out /out --partitions partitions.csv \
-      --source-commit "${SOURCE_COMMIT}" --idf-image "${IDF_IMAGE}"
+      --build-dir build --out /out --partitions "${PARTITIONS_FILE}" \
+      --source-commit "${SOURCE_COMMIT}" --idf-image "${IDF_IMAGE}" \
+      "${MANIFEST_SB_FLAGS[@]}"
 
 # The published artefact is the bundle and nothing else: no toolchain, no layers, no
 # base image to keep patched. ~1.2 MB in the registry, and a digest to quote.

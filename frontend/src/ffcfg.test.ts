@@ -15,6 +15,7 @@ import {
   HEADER_SIZE,
   KEY_ORDER,
   MAGIC,
+  MAX_CA_PEM_BYTES,
   MAX_NETWORKS,
   MAX_PAYLOAD,
   PARTITION_SIZE,
@@ -192,6 +193,7 @@ describe('buildFfCfgFields', () => {
       power: 'sleepy',
       wakeS: '120',
       nets: [{ ssid: 'b' }],
+      ca: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n',
     })
     expect(Object.keys(fields)).toEqual([...KEY_ORDER])
   })
@@ -393,5 +395,59 @@ describe('agentReadsNets', () => {
     ['dev', null],
   ])('%s → %s', (version, expected) => {
     expect(agentReadsNets(version)).toBe(expected)
+  })
+})
+
+describe('ff_cfg — optional local CA trust anchor (S-4)', () => {
+  const SAMPLE_CA = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n'
+
+  it('omits blank ca and normalizes CRLF with a trailing newline', () => {
+    const without = buildFfCfgFields({
+      apiBase: 'https://192.168.1.50:8443',
+      mqttUri: 'mqtts://192.168.1.50:8884',
+      link: 'ethernet',
+      ca: '   \r\n  ',
+    })
+    expect('ca' in without).toBe(false)
+
+    const withCa = buildFfCfgFields({
+      apiBase: 'https://192.168.1.50:8443',
+      mqttUri: 'mqtts://192.168.1.50:8884',
+      link: 'ethernet',
+      ca: '  -----BEGIN CERTIFICATE-----\r\nMIIB\r\n-----END CERTIFICATE-----  ',
+    })
+    expect(withCa.ca).toBe(SAMPLE_CA)
+    expect(() => validateFfCfg(withCa)).not.toThrow()
+    expect(encodeFfCfg(withCa).length).toBe(PARTITION_SIZE)
+  })
+
+  it('rejects private keys, non-ASCII, missing markers, and > MAX_CA_PEM_BYTES', () => {
+    expect(MAX_CA_PEM_BYTES).toBe(1023)
+    const base: FfCfgFields = { ...MINIMAL, link: 'ethernet' }
+    expect(() => validateFfCfg({ ...base, ca: 'not-pem' })).toThrow(/CERTIFICATE/)
+    expect(() =>
+      validateFfCfg({
+        ...base,
+        ca: '-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n',
+      }),
+    ).toThrow(/CERTIFICATE/)
+    expect(() =>
+      validateFfCfg({
+        ...base,
+        ca: '-----BEGIN CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n-----END CERTIFICATE-----\n',
+      }),
+    ).toThrow(/private key/)
+    expect(() =>
+      validateFfCfg({
+        ...base,
+        ca: '-----BEGIN CERTIFICATE-----\né\n-----END CERTIFICATE-----\n',
+      }),
+    ).toThrow(/ASCII/)
+    expect(() =>
+      validateFfCfg({
+        ...base,
+        ca: `-----BEGIN CERTIFICATE-----\n${'A'.repeat(1000)}\n-----END CERTIFICATE-----\n`,
+      }),
+    ).toThrow(/1023/)
   })
 })

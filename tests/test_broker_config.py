@@ -390,3 +390,90 @@ class TestComposeWiring:
         assert secret_admin not in combined
         assert secret_ingestor not in combined
         assert secret_commander not in combined
+
+
+class TestOptionalTlsAndMtlsConfig:
+    """S-3 / S-4: optional Mosquitto TLS/mTLS drop-ins, renderer, and CRL publisher."""
+
+    def test_stock_conf_d_has_no_active_mtls_conf(self) -> None:
+        active = sorted(p.name for p in (MOSQUITTO_DIR / "conf.d").glob("*.conf"))
+        assert active == ["20-dynsec.conf"]
+        assert (MOSQUITTO_DIR / "conf.d" / "30-mtls.conf.example").is_file()
+
+    def test_docker_tls_and_mtls_dropins_and_overlay(self) -> None:
+        tls_dir = REPO_ROOT / "docker" / "tls"
+        tls_directives = _directives(tls_dir / "mosquitto-tls.conf")
+        assert "listener 8883" in tls_directives
+        assert "require_certificate false" in tls_directives
+        assert "tls_version tlsv1.2" in tls_directives
+
+        mtls_directives = _directives(tls_dir / "mosquitto-mtls.conf")
+        example_directives = _directives(MOSQUITTO_DIR / "conf.d" / "30-mtls.conf.example")
+        assert mtls_directives == example_directives
+        for expected in (
+            "listener 8883",
+            "cafile /mosquitto/certs/ca.pem",
+            "certfile /mosquitto/certs/server.pem",
+            "keyfile /mosquitto/certs/server.key",
+            "tls_version tlsv1.2",
+            "require_certificate true",
+            "use_identity_as_username true",
+            "crlfile /mosquitto/crl/crl.pem",
+        ):
+            assert expected in mtls_directives
+
+        for path in tls_dir.rglob("*"):
+            if path.is_file():
+                assert "allow_anonymous true" not in path.read_text(encoding="utf-8")
+
+        overlay = (REPO_ROOT / "docker" / "docker-compose.tls.yml").read_text(encoding="utf-8")
+        assert "/etc/nginx/fleetforge.d/10-tls.conf:ro" in overlay
+        assert "/mosquitto/tls/30-tls.conf:ro" in overlay
+        assert "MTLS_ARTIFACT_MODE" in overlay
+        assert "MTLS_CRL_PATH" in overlay
+        assert "/crl:/etc/fleetforge/crl" in overlay
+        assert "/crl:/mosquitto/crl:ro" in overlay
+        non_comment_lines = [
+            line for line in overlay.splitlines() if not line.lstrip().startswith("#")
+        ]
+        assert not any("ca.key" in line for line in non_comment_lines)
+
+    def test_render_mosquitto_mtls_conf_and_crl_publishers(self, tmp_path: Path) -> None:
+        from fleetforge.broker.mtls import (
+            CrlPublishError,
+            FileCrlPublisher,
+            NullCrlPublisher,
+            create_crl_publisher,
+            render_mosquitto_mtls_conf,
+        )
+
+        rendered = render_mosquitto_mtls_conf()
+        assert "require_certificate true\n" in rendered
+        assert "use_identity_as_username true\n" in rendered
+        assert "crlfile /mosquitto/crl/crl.pem\n" in rendered
+
+        server_only = render_mosquitto_mtls_conf(require_certificate=False, tls_version="tlsv1.3")
+        assert "require_certificate false\n" in server_only
+        assert "use_identity_as_username" not in server_only
+        assert "tls_version tlsv1.3\n" in server_only
+
+        with pytest.raises(ValueError, match="port"):
+            render_mosquitto_mtls_conf(port=0)
+        with pytest.raises(ValueError, match="tls_version"):
+            render_mosquitto_mtls_conf(tls_version="tlsv1.1")
+        with pytest.raises(ValueError, match="control characters"):
+            render_mosquitto_mtls_conf(cafile="/etc/ca.pem\nallow_anonymous false")
+
+        assert isinstance(create_crl_publisher(None), NullCrlPublisher)
+        assert isinstance(create_crl_publisher("   "), NullCrlPublisher)
+        assert NullCrlPublisher().publish_crl("-----BEGIN X509 CRL-----\n") is False
+
+        crl_path = tmp_path / "certs" / "crl.pem"
+        pub = create_crl_publisher(str(crl_path))
+        assert isinstance(pub, FileCrlPublisher)
+        assert pub.publish_crl("-----BEGIN X509 CRL-----\n-----END X509 CRL-----\n") is True
+        assert crl_path.read_text(encoding="ascii").startswith("-----BEGIN X509 CRL-----")
+        assert (crl_path.stat().st_mode & 0o777) == 0o644
+
+        with pytest.raises(CrlPublishError):
+            FileCrlPublisher(tmp_path).publish_crl("-----BEGIN X509 CRL-----\n")

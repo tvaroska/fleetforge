@@ -12,16 +12,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime as dt
 import json
 import logging
+import math
 import os
 import signal
+import sys
 import time
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import aiomqtt
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -29,9 +34,20 @@ from fleetforge import retention
 from fleetforge.clock import now_utc
 from fleetforge.config import Settings, get_settings
 from fleetforge.db.base import get_engine, get_sessionmaker
+from fleetforge.db.models import Project
+from fleetforge.events import DeviceEvent, EventType
 from fleetforge.ingest import otel
 from fleetforge.ingest.handlers import handle_up_message
+from fleetforge.ingest.protocol import (
+    LogPayload,
+    TelemetryPayload,
+    UpChannel,
+    decode,
+    parse_up_topic,
+)
 from fleetforge.ingest.rate_budget import DeviceIngestRateLimiter
+from fleetforge.ingestor.metrics_server import start_metrics_server
+from fleetforge.metrics import IngestorMetrics
 from fleetforge.storage.factory import create_object_store, object_store_configured
 from fleetforge.storage.objectstore import ObjectStore
 
@@ -137,6 +153,85 @@ async def keep_alive(
         await asyncio.sleep(HEARTBEAT_INTERVAL)
 
 
+def _extract_event_ts_lag(raw_payload: bytes, received_at: dt.datetime) -> float | None:
+    if not raw_payload:
+        return None
+    try:
+        data = json.loads(raw_payload)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in ("event_ts", "ts"):
+        val = data.get(key)
+        if isinstance(val, int | float) and not isinstance(val, bool):
+            try:
+                fval = float(val)
+            except (OverflowError, ValueError):
+                continue
+            if math.isfinite(fval):
+                ts_seconds = fval / 1000.0 if fval >= 1e12 else fval
+                return max(0.0, received_at.timestamp() - ts_seconds)
+    return None
+
+
+async def _resolve_project_slug(
+    session: AsyncSession,
+    project_id: uuid.UUID | None,
+    cache: dict[uuid.UUID, str],
+) -> str:
+    if project_id is None:
+        return "default"
+    cached = cache.get(project_id)
+    if cached is not None:
+        return cached
+    slug = await session.scalar(select(Project.slug).where(Project.id == project_id))
+    if isinstance(slug, str) and slug:
+        cache[project_id] = slug
+        return slug
+    return str(project_id)
+
+
+def _observe_committed_event(
+    *,
+    metrics: IngestorMetrics,
+    channel: str,
+    topic: str,
+    payload: bytes,
+    received_at: dt.datetime,
+    event: DeviceEvent,
+    project_slug: str,
+) -> None:
+    metrics.record_ingest(channel, "ok")
+    if event.type is EventType.DEVICE_DEPLOY and event.is_terminal and event.state:
+        metrics.record_deploy_outcome(project_slug, event.state)
+
+    lag_s = _extract_event_ts_lag(payload, received_at)
+    if channel == UpChannel.TELEMETRY:
+        decoded_tel = decode(TelemetryPayload, topic, payload)
+        if decoded_tel is not None:
+            if decoded_tel.unusable > 0:
+                metrics.record_telemetry_rejected(decoded_tel.unusable)
+            for sample in decoded_tel.samples:
+                metrics.record_telemetry_sample(
+                    project=project_slug,
+                    device_id=event.device_id,
+                    metric=sample.name,
+                    value=sample.value,
+                )
+            if lag_s is None and decoded_tel.samples:
+                oldest_or_newest_ms = min(sample.age_ms for sample in decoded_tel.samples)
+                lag_s = max(0.0, oldest_or_newest_ms / 1000.0)
+    elif channel == UpChannel.LOG and lag_s is None:
+        decoded_log = decode(LogPayload, topic, payload)
+        if decoded_log is not None and decoded_log.lines:
+            newest_ms = min(line.age_ms for line in decoded_log.lines)
+            lag_s = max(0.0, newest_ms / 1000.0)
+
+    if lag_s is not None:
+        metrics.observe_broker_lag(channel, lag_s)
+
+
 async def handle_message(
     message: aiomqtt.Message,
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -144,38 +239,91 @@ async def handle_message(
     *,
     settings: Settings | None = None,
     rate_limiter: DeviceIngestRateLimiter | None = None,
+    metrics: IngestorMetrics | None = None,
+    project_slug_cache: dict[uuid.UUID, str] | None = None,
 ) -> None:
     """Handle one inbound device message; never raise."""
     received_at = now_utc()
     topic = message.topic.value
     payload = message.payload if isinstance(message.payload, bytes | bytearray) else b""
+    raw_bytes = bytes(payload)
+    parsed = parse_up_topic(topic)
+    channel = parsed.channel if parsed is not None else "unknown"
+    if metrics is not None:
+        metrics.touch_message(received_at)
+    before_rate_dropped = rate_limiter.dropped_total if rate_limiter is not None else 0
+
     logger.info(
         "mqtt rx topic=%s qos=%s retain=%s bytes=%d",
         topic,
         message.qos,
         message.retain,
-        len(payload),
+        len(raw_bytes),
     )
     try:
+        slug_cache = project_slug_cache if project_slug_cache is not None else {}
+        project_slug = "default"
         async with sessionmaker() as session:
             event = await handle_up_message(
                 session,
                 topic=topic,
-                payload=bytes(payload),
+                payload=raw_bytes,
                 retained=message.retain,
                 received_at=received_at,
                 tolerance=tolerance,
                 settings=settings,
                 rate_limiter=rate_limiter,
             )
+            if (
+                metrics is not None
+                and event is not None
+                and (
+                    channel == UpChannel.TELEMETRY
+                    or (event.type is EventType.DEVICE_DEPLOY and event.is_terminal and event.state)
+                )
+            ):
+                project_slug = await _resolve_project_slug(session, event.project_id, slug_cache)
             await session.commit()
+
         if event is not None:
             logger.info(
                 "ingested %s device=%s online=%s", event.type, event.device_id, event.online
             )
+            if metrics is not None:
+                try:
+                    _observe_committed_event(
+                        metrics=metrics,
+                        channel=channel,
+                        topic=topic,
+                        payload=raw_bytes,
+                        received_at=received_at,
+                        event=event,
+                        project_slug=project_slug,
+                    )
+                except Exception as obs_exc:  # noqa: BLE001 - never double-count a committed event as ingest error
+                    logger.warning(
+                        "post-commit metrics observation failed for topic %s (%s)",
+                        topic,
+                        type(obs_exc).__name__,
+                    )
+        elif metrics is not None:
+            outcome = (
+                "rate_limited"
+                if rate_limiter is not None and rate_limiter.dropped_total > before_rate_dropped
+                else "dropped"
+            )
+            metrics.record_ingest(channel, outcome)
+            if outcome == "dropped" and channel == UpChannel.TELEMETRY and raw_bytes:
+                decoded_tel = decode(TelemetryPayload, topic, raw_bytes)
+                if decoded_tel is not None and decoded_tel.unusable > 0:
+                    metrics.record_telemetry_rejected(decoded_tel.unusable)
     except (SQLAlchemyError, OSError, ValueError) as exc:
+        if metrics is not None:
+            metrics.record_ingest(channel, "error")
         logger.error("ingest failed for topic %s: %s", topic, exc)
     except Exception as exc:  # noqa: BLE001 - one bad message must never kill the sole ingestor
+        if metrics is not None:
+            metrics.record_ingest(channel, "error")
         logger.error(
             "unexpected ingest error for topic %s (%s): %s", topic, type(exc).__name__, exc
         )
@@ -191,6 +339,8 @@ async def run_once(
     *,
     settings: Settings | None = None,
     rate_limiter: DeviceIngestRateLimiter | None = None,
+    metrics: IngestorMetrics | None = None,
+    project_slug_cache: dict[uuid.UUID, str] | None = None,
 ) -> None:
     """Connect, subscribe, and consume until the connection drops."""
     readiness = ingestor_capabilities_status(settings) if settings is not None else None
@@ -223,6 +373,8 @@ async def run_once(
                         tolerance,
                         settings=settings,
                         rate_limiter=rate_limiter,
+                        metrics=metrics,
+                        project_slug_cache=project_slug_cache,
                     )
                 finally:
                     consumer.busy_since = None
@@ -242,6 +394,7 @@ async def run(
     *,
     settings: Settings | None = None,
     rate_limiter: DeviceIngestRateLimiter | None = None,
+    metrics: IngestorMetrics | None = None,
 ) -> None:
     """Consume forever, reconnecting with capped exponential backoff."""
     limiter = (
@@ -249,28 +402,62 @@ async def run(
         if rate_limiter is not None
         else DeviceIngestRateLimiter.from_settings(settings)
     )
+    metrics_registry = (
+        metrics
+        if metrics is not None
+        else (
+            IngestorMetrics(max_telemetry_series=settings.metrics_telemetry_max_series)
+            if settings is not None
+            else None
+        )
+    )
+    project_slug_cache: dict[uuid.UUID, str] = {}
+    metrics_server: asyncio.Server | None = None
+    if settings is not None and settings.ingestor_metrics_port > 0 and metrics_registry is not None:
+        metrics_server = await start_metrics_server(
+            settings.ingestor_metrics_host,
+            settings.ingestor_metrics_port,
+            registry=metrics_registry,
+            bearer_token=settings.metrics_bearer_token,
+        )
+        logger.info(
+            "ingestor metrics server listening on %s:%d",
+            settings.ingestor_metrics_host,
+            settings.ingestor_metrics_port,
+        )
+
     delay = RECONNECT_INITIAL_DELAY
-    while True:
-        try:
-            await run_once(
-                hostname,
-                port,
-                sessionmaker,
-                tolerance,
-                username,
-                password,
-                settings=settings,
-                rate_limiter=limiter,
-            )
-            logger.warning("broker connection closed; reconnecting")
-        except aiomqtt.MqttError as exc:
-            logger.warning("broker error (%s); reconnecting in %.0fs", exc, delay)
-        except OSError as exc:
-            logger.warning("broker unreachable (%s); reconnecting in %.0fs", exc, delay)
-        else:
-            delay = RECONNECT_INITIAL_DELAY
-        await asyncio.sleep(delay)
-        delay = min(delay * 2, RECONNECT_MAX_DELAY)
+    try:
+        while True:
+            try:
+                await run_once(
+                    hostname,
+                    port,
+                    sessionmaker,
+                    tolerance,
+                    username,
+                    password,
+                    settings=settings,
+                    rate_limiter=limiter,
+                    metrics=metrics_registry,
+                    project_slug_cache=project_slug_cache,
+                )
+                logger.warning("broker connection closed; reconnecting")
+            except aiomqtt.MqttError as exc:
+                logger.warning("broker error (%s); reconnecting in %.0fs", exc, delay)
+            except OSError as exc:
+                logger.warning("broker unreachable (%s); reconnecting in %.0fs", exc, delay)
+            else:
+                delay = RECONNECT_INITIAL_DELAY
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, RECONNECT_MAX_DELAY)
+    finally:
+        if metrics_server is not None:
+            metrics_server.close()
+            if sys.version_info >= (3, 13):
+                metrics_server.close_clients()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(metrics_server.wait_closed(), timeout=5.0)
 
 
 async def sweep_once(

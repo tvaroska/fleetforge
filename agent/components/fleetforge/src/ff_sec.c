@@ -23,10 +23,13 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "ff_cfg_internal.h"
 #include "ff_identity_internal.h"
+#include "ff_store_internal.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "mbedtls/base64.h"
+#include "mbedtls/platform_util.h"
 #include "nvs.h"
 
 static const char *TAG = "ff-sec";
@@ -249,14 +252,14 @@ static esp_err_t store_secrets_json(const cJSON *secrets_obj, uint32_t rev)
 typedef struct {
     char url[FF_CFG_MAX_URI + sizeof(SECRETS_PATH)];
     char raw_cred[FF_CRED_MAX_USER + 1 + FF_CRED_MAX_PASS];
-    unsigned char b64[256];
-    char auth_hdr[272];
+    unsigned char b64[260];
+    char auth_hdr[276];
 } secrets_scratch_t;
 
 static void free_scratch(secrets_scratch_t *scratch)
 {
     if (scratch != NULL) {
-        memset(scratch, 0, sizeof(*scratch));
+        mbedtls_platform_zeroize(scratch, sizeof(*scratch));
         free(scratch);
     }
 }
@@ -316,11 +319,20 @@ static void run_secrets_sync(void)
              (const char *)scratch->b64);
     memset(scratch->b64, 0, sizeof(scratch->b64));
 
+    const char *ca_pem = ff_cfg_ca_pem();
+    const char *client_cert = NULL;
+    const char *client_key = NULL;
+    if (ff_cfg_same_origin(s_cfg->api_base, scratch->url)) {
+        (void)ff_store_load_mtls(&client_cert, &client_key);
+    }
     esp_http_client_config_t config = {
         .url = scratch->url,
         .method = HTTP_METHOD_GET,
         .timeout_ms = SECRETS_TIMEOUT_MS,
-        .crt_bundle_attach = esp_crt_bundle_attach,
+        .cert_pem = ca_pem,
+        .client_cert_pem = client_cert,
+        .client_key_pem = client_key,
+        .crt_bundle_attach = ca_pem != NULL ? NULL : esp_crt_bundle_attach,
         .disable_auto_redirect = true,
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);
@@ -495,16 +507,21 @@ static void start_sync_task(void)
 void ff_sec_on_cfg(uint32_t target_rev, esp_mqtt_client_handle_t client,
                    const char *topic_announce)
 {
+    bool should_sync = false;
+    portENTER_CRITICAL(&s_sec_lock);
     s_client = client;
     if (topic_announce != NULL) {
         strlcpy(s_topic_announce, topic_announce, sizeof(s_topic_announce));
     }
-    if (target_rev <= s_local_rev) {
-        return;
+    if (target_rev > s_local_rev) {
+        if (target_rev > s_target_rev) {
+            s_retry_rounds = 0;
+        }
+        s_target_rev = target_rev;
+        should_sync = true;
     }
-    if (target_rev > s_target_rev) {
-        s_retry_rounds = 0;
+    portEXIT_CRITICAL(&s_sec_lock);
+    if (should_sync) {
+        start_sync_task();
     }
-    s_target_rev = target_rev;
-    start_sync_task();
 }

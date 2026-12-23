@@ -24,6 +24,7 @@ from fleetforge.api.deps import (
     require_unpinned_admin,
 )
 from fleetforge.api.main import create_app
+from fleetforge.api.routers.metrics import require_metrics_auth
 from fleetforge.auth.tokens import ADMIN_TOKEN_PREFIX, ENROLLMENT_TOKEN_PREFIX, issue_token
 from fleetforge.db.models import (
     AdminToken,
@@ -62,8 +63,17 @@ PUBLIC_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
 DEVICE_BASIC_AUTH_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
     {
         ("GET", "/v1/device-secrets"),
+        ("POST", "/v1/device-certs/rotate"),
         ("PUT", "/v1/devices/{gateway_id}/relay"),
         ("POST", "/v1/devices/{gateway_id}/relay-sync"),
+    }
+)
+
+# Prometheus scrape routes accepting either METRICS_BEARER_TOKEN or `require_admin`.
+METRICS_AUTH_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", "/metrics"),
+        ("GET", "/v1/metrics"),
     }
 )
 
@@ -101,6 +111,8 @@ def find_unprotected_routes(app: FastAPI, *, min_checked: int = 0) -> list[tuple
             key = (method, route.path)
             if has_admin or key in PUBLIC_ALLOWLIST or key in DEVICE_BASIC_AUTH_ALLOWLIST:
                 continue
+            if key in METRICS_AUTH_ALLOWLIST and require_metrics_auth in calls:
+                continue
             offenders.append(key)
     assert checked >= min_checked, (
         f"auth inventory inspected only {checked} routes (expected >= {min_checked})"
@@ -114,6 +126,16 @@ def test_every_route_outside_public_allowlist_requires_admin_auth() -> None:
     app = create_app()
     offenders = find_unprotected_routes(app, min_checked=70)
     assert offenders == [], f"unprotected API routes outside allowlist: {offenders}"
+
+
+@pytest.mark.smoke
+def test_mcp_enabled_routes_require_admin_auth() -> None:
+    """P-2: lazily mounted `/v1/mcp` routes also enforce `require_admin`."""
+    app = create_app(settings_override=settings_for_tests(ff_mcp_enabled=True))
+    paths = {(m, r.path) for r in _iter_api_routes(app) for m in (r.methods or ())}
+    assert ("POST", "/v1/mcp") in paths
+    offenders = find_unprotected_routes(app, min_checked=70)
+    assert offenders == [], f"unprotected MCP API routes: {offenders}"
 
 
 @pytest.mark.unit
@@ -298,6 +320,10 @@ async def test_project_pinned_token_cannot_mutate_other_project_routes(
         ("POST", f"/v1/devices/{beta_dev_id}/decommission", {}),
         ("DELETE", f"/v1/devices/{beta_dev_id}", {}),
         ("POST", f"/v1/devices/{beta_dev_id}/reboot", {}),
+        ("GET", f"/v1/devices/{beta_dev_id}/certs", {}),
+        ("POST", f"/v1/devices/{beta_dev_id}/certs/rotate", {"json": {"csr_pem": "invalid"}}),
+        ("POST", f"/v1/devices/{beta_dev_id}/certs/deadbeef/revoke", {"json": {}}),
+        ("GET", "/v1/mtls/crl.pem", {}),
         ("POST", "/v1/groups?project=beta", {"json": {"name": "rogue"}}),
     ]
 

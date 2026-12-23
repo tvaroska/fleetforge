@@ -58,6 +58,7 @@ export const KEY_ORDER = [
   'power',
   'wake_s',
   'nets',
+  'ca',
 ] as const
 
 /** The two the firmware cannot invent a default for: nowhere to enroll, nowhere to connect. */
@@ -75,6 +76,7 @@ export const MAX_PSK_BYTES = 64
 export const MAX_URI_BYTES = 159
 export const MAX_TOKEN_BYTES = 127
 export const MAX_NTP_BYTES = 63
+export const MAX_CA_PEM_BYTES = 1023
 export const MAX_HB_S = 86400
 
 /** The first agent that reads `nets`. Older agents join network 1 only. */
@@ -119,6 +121,8 @@ export type FlashConfigInput = {
   wakeS?: string
   /** Networks 2..N, in priority order (`ssid`/`psk` above are network 1). */
   nets?: FlashNetworkInput[]
+  /** Optional local-CA PEM root certificate (S-4, <= MAX_CA_PEM_BYTES). */
+  ca?: string
 }
 
 /** A blank-tolerant integer parse. `field` names the *key*, never the value. */
@@ -158,6 +162,12 @@ export function buildFfCfgFields(input: FlashConfigInput): FfCfgFields {
   // trimmed nor dropped: a blank row the operator added is refused by `validateFfCfg`.
   if (input.nets && input.nets.length > 0) {
     fields.nets = input.nets.map((n) => (n.psk ? { ssid: n.ssid, psk: n.psk } : { ssid: n.ssid }))
+  }
+  if (input.ca !== undefined) {
+    const normalizedCa = input.ca.replace(/\r\n?/g, '\n').trim()
+    if (normalizedCa !== '') {
+      fields.ca = `${normalizedCa}\n`
+    }
   }
   return fields
 }
@@ -247,6 +257,25 @@ export function agentReadsNets(version: string): boolean | null {
  * board with no wake interval that reaches `POST /v1/enroll` spends a single-use token to
  * earn a 422 — the same rule the simulator and the CLI both follow.
  */
+function validateCa(fields: FfCfgFields): void {
+  const ca: unknown = fields.ca
+  if (ca === undefined || ca === null) return
+  if (typeof ca !== 'string' || /[^\x00-\x7f]/.test(ca)) {
+    throw new FfCfgError('ca must be an ASCII PEM certificate string')
+  }
+  if (utf8Length(ca) > MAX_CA_PEM_BYTES) {
+    throw new FfCfgError(`ca must be at most ${MAX_CA_PEM_BYTES} bytes`)
+  }
+  if (ca.includes('PRIVATE KEY')) {
+    throw new FfCfgError('ca must be a public PEM certificate, never a private key')
+  }
+  const begin = ca.indexOf('-----BEGIN CERTIFICATE-----')
+  const end = ca.indexOf('-----END CERTIFICATE-----')
+  if (begin < 0 || end <= begin) {
+    throw new FfCfgError('ca must contain a PEM CERTIFICATE block')
+  }
+}
+
 export function validateFfCfg(fields: FfCfgFields): void {
   const link = String(fields.link ?? 'wifi')
   if (!(LINKS as readonly string[]).includes(link)) {
@@ -296,6 +325,7 @@ export function validateFfCfg(fields: FfCfgFields): void {
       )
     }
   }
+  validateCa(fields)
 }
 
 // CRC-32/IEEE: reflected, polynomial 0xEDB88320, init and xorout 0xFFFFFFFF. Exactly what

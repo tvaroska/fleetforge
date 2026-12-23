@@ -277,6 +277,11 @@ def deploy_config_gaps(settings: Settings) -> list[str]:
         gaps.append("PUBLIC_BASE_URL")
     if not mqtt_command_configured(settings):
         gaps.append("MQTT_COMMAND_USERNAME/_PASSWORD")
+    if settings.mtls_artifact_mode != "off":
+        if not (settings.mtls_proxy_secret or "").strip():
+            gaps.append("MTLS_PROXY_SECRET")
+        if not (settings.mtls_ca_cert_pem or "").strip():
+            gaps.append("MTLS_CA_CERT_PEM")
     mem_gap = surface_memory_budget_gap(settings)
     if mem_gap is not None:
         gaps.append(mem_gap)

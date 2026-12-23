@@ -319,6 +319,36 @@ export type DeploySummary = {
   sent_by?: DeploySender | null
   selftest?: DeploySelfTest | null
 }
+export type DeviceCertIssued = {
+  device_id: string
+  serial_hex: string
+  fingerprint_sha256: string
+  client_cert_pem: string
+  ca_cert_pem: string
+  not_before: string
+  not_after: string
+  revoked_previous_count: number
+}
+export type DeviceCertList = { device_id: string; certificates: DeviceCertSummary[] }
+export type DeviceCertRevokeRequest = {
+  reason?: 'unspecified' | 'key_compromise' | 'superseded' | 'cessation_of_operation'
+}
+export type DeviceCertRotateRequest = {
+  csr_pem: string
+  revoke_previous?: boolean
+  ttl_days?: number | null
+}
+export type DeviceCertSummary = {
+  serial_hex: string
+  fingerprint_sha256: string
+  subject_cn: string
+  not_before: string
+  not_after: string
+  revoked_at?: string | null
+  revoked_reason?: string | null
+  issued_by?: string | null
+  created_at: string
+}
 export type DeviceGroupCreate = { name: string; description?: string | null }
 export type DeviceGroupList = { groups: DeviceGroupSummary[] }
 export type DeviceGroupSummary = {
@@ -342,6 +372,7 @@ export type DeviceLogLine = {
 }
 export type DeviceLogTail = { device_id: string; lines: DeviceLogLine[] }
 export type DeviceSecretsResponse = { secrets_rev: number; secrets: Record<string, string> }
+export type DeviceSelfCertRotateRequest = { csr_pem: string; revoke_previous?: boolean }
 export type DeviceSummary = {
   device_id: string
   name: string | null
@@ -421,8 +452,17 @@ export type EnrollRequest = {
   capabilities?: string[]
   sub_versions?: Record<string, string> | null
   safe_mode?: boolean | null
+  csr_pem?: string | null
 }
-export type EnrollResponse = { device_id: string; mqtt_username: string; mqtt_password: string }
+export type EnrollResponse = {
+  device_id: string
+  mqtt_username: string
+  mqtt_password: string
+  client_cert_pem?: string | null
+  ca_cert_pem?: string | null
+  cert_serial?: string | null
+  cert_expires_at?: string | null
+}
 export type EnrollmentTokenCreate = { group_id?: string | null }
 export type EnrollmentTokenIssued = {
   id: string

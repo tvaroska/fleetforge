@@ -58,7 +58,8 @@ def mint_deploy_artifact_url(
     """Mint the public (or parent-gateway edge-relay) download URL for `sha256`."""
     base_url = relay_base_url.rstrip("/") if relay_base_url else _require_public_base_url(settings)
     use_http = (
-        device is not None
+        settings.mtls_artifact_mode == "off"
+        and device is not None
         and device.free_heap is not None
         and 0 < device.free_heap < LOW_HEAP_HTTP_FALLBACK_BYTES
         and base_url.startswith("https://")

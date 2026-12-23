@@ -43,6 +43,21 @@ bool ff_net_wifi_is_offline_mode(void);
 void ff_net_wifi_set_improv_ble_enabled(bool enabled);
 void ff_net_wifi_improv_authorize(void);
 
+/* S-2: Authorize-gated SoftAP fallback Wi-Fi provisioning. */
+void ff_net_wifi_set_softap_enabled(bool enabled);
+void ff_net_wifi_softap_authorize(void);
+esp_err_t ff_net_softap_window_start(void);
+void ff_net_softap_window_stop(void);
+bool ff_net_softap_is_active(void);
+/* Copy ephemeral SSID, WPA2 passphrase, and PoP token for local UI/QR/console display.
+ * Returns true only while a window is active AND physically authorized; otherwise zeroes
+ * output buffers and returns false. */
+bool ff_net_softap_get_window_info(char *ssid_out, size_t ssid_cap, char *pass_out,
+                                   size_t pass_cap, char *pop_out, size_t pop_cap);
+esp_err_t ff_net_softap_submit_credentials(const char *pop_token, const char *ssid,
+                                           const char *psk);
+esp_err_t ff_net_softap_handle_json(const char *body, size_t len);
+
 /* Called by an adapter's IP_EVENT handler. Unblocks ff_net_bring_up(). */
 void ff_net_report_got_ip(esp_netif_t *netif);
 

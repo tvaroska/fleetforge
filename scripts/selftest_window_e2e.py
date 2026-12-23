@@ -578,7 +578,9 @@ def setup(run: Run) -> None:
     run.say(f"upload   {len(uploaded)} labels ({', '.join(uploaded)})")
     run.window(False)
     for board in run.boards.values():
-        start_board(board, run.api.base, run.labels["baseline"], run.password)
+        start_board(
+            board, run.api.base, run.labels["baseline"], run.password, ca_cert=run.api.ca_cert
+        )
         run.say(f"board    {board.key} = {board.name} -> {board.device_id}")
     for board in run.boards.values():
         if not wait_online(run, board):
@@ -588,10 +590,45 @@ def setup(run: Run) -> None:
             )
 
 
+def _parse_cli_args(raw_args: Sequence[str]) -> tuple[str, Path, str | None]:
+    positional: list[str] = []
+    ca_cert = os.environ.get("FF_CA_CERT") or os.environ.get("SSL_CERT_FILE") or None
+    idx = 0
+    while idx < len(raw_args):
+        arg = raw_args[idx]
+        if arg == "--ca-cert":
+            if idx + 1 >= len(raw_args):
+                raise SetupError("--ca-cert requires a PEM file path")
+            ca_cert = raw_args[idx + 1]
+            idx += 2
+        elif arg.startswith("--ca-cert="):
+            val = arg.split("=", 1)[1]
+            if not val:
+                raise SetupError("--ca-cert requires a non-empty PEM file path")
+            ca_cert = val
+            idx += 1
+        elif arg.startswith("--"):
+            raise SetupError(f"unknown option: {arg}")
+        else:
+            positional.append(arg)
+            idx += 1
+    base = (
+        positional[0]
+        if positional
+        else f"http://localhost:{os.environ.get('FF_HTTP_PORT', '8088')}"
+    )
+    out = Path(positional[1] if len(positional) > 1 else DEFAULT_OUT)
+    if ca_cert is not None and not Path(ca_cert).is_file():
+        raise SetupError(f"CA certificate file not found: {ca_cert}")
+    return base, out, ca_cert
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    base = args[0] if args else f"http://localhost:{os.environ.get('FF_HTTP_PORT', '8088')}"
-    out = Path(args[1] if len(args) > 1 else DEFAULT_OUT)
+    try:
+        base, out, ca_cert = _parse_cli_args(list(sys.argv[1:] if argv is None else argv))
+    except SetupError as error:
+        print(f"SETUP FAILED: {error}")
+        return 2
     breaking = os.environ.get("E2E_BREAK") or None
     if breaking is not None and breaking not in SCENARIOS:
         print(f"SETUP FAILED: E2E_BREAK={breaking} is not one of {', '.join(SCENARIOS)}")
@@ -609,7 +646,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     }
     run = Run(
-        api=Api(base.rstrip("/")),
+        api=Api(base.rstrip("/"), ca_cert=ca_cert),
         out=out,
         password=password,
         labels=labels_for(tag),

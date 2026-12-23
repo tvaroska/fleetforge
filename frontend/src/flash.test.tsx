@@ -2,11 +2,11 @@
 // credential redaction & non-persistence, failure revocation, capability checks, and
 // diagnostic bundle scrubbing.
 
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentBuildInfo } from './api'
-import { planWrite, predictDeviceId } from './flash'
+import { planWrite, predictDeviceId, useFlashBoard } from './flash'
 import { FlashBoard } from './FlashBoard'
 import { BUILT_IN_PORT, checkChosenPort } from './flasher'
 import {
@@ -29,6 +29,7 @@ import {
   manifest,
   mockFetch,
   setupWebSerialJsdom,
+  sha256,
 } from './flashTestHelpers'
 
 beforeEach(() => {
@@ -475,5 +476,175 @@ describe('FlashBoard — the diagnostic bundle', () => {
     expect(bundle).toContain('ffe_[REDACTED]')
     expect(bundle).toContain('mqtts://fleet:[REDACTED]@bench.local:8883')
     expect(bundle).toContain(`passphrase ${PASSPHRASE.length} chars (never printed)`)
+  })
+})
+
+function signedSb2Binary(): Uint8Array {
+  const buf = new Uint8Array(8192).fill(0xff)
+  buf[0] = 0xe9
+  buf[4096] = 0xe7
+  buf[4097] = 0x02
+  return buf
+}
+
+function sb2PartitionTable(): Uint8Array {
+  const rows: Array<[string, number, number, number, number]> = [
+    ['nvs', 1, 2, 0x11000, 0x6000],
+    ['otadata', 1, 0, 0x17000, 0x2000],
+    ['phy_init', 1, 1, 0x19000, 0x1000],
+    ['ff_cfg', 1, 0x40, 0x1a000, 0x1000],
+    ['ota_0', 0, 0x10, 0x20000, 0x1e0000],
+  ]
+  const bytes = new Uint8Array(rows.length * 32 + 32)
+  const view = new DataView(bytes.buffer)
+  rows.forEach(([label, type, subtype, offset, size], index) => {
+    const at = index * 32
+    view.setUint16(at, 0x50aa, true)
+    view.setUint8(at + 2, type)
+    view.setUint8(at + 3, subtype)
+    view.setUint32(at + 4, offset, true)
+    view.setUint32(at + 8, size, true)
+    bytes.set(new TextEncoder().encode(label), at + 12)
+  })
+  view.setUint16(rows.length * 32, 0xebeb, true)
+  return bytes
+}
+
+describe('FlashBoard — Secure Boot v2 eFuse safeguards', () => {
+  it('blocks ab-4m-sb2-v1 bundles by default before minting a token or writing bytes', async () => {
+    const sb2Manifest = await manifest({
+      partition_layout: 'ab-4m-sb2-v1',
+      config_partition: { label: 'ff_cfg', offset: 0x1a000, size: 4096 },
+    })
+    const { calls } = mockFetch(
+      await defaultRoutes({
+        'GET /v1/agent/manifest': () => json(sb2Manifest),
+      }),
+    )
+    const flasher = new FakeFlasher(chipInfo())
+    await flashWith(flasher)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/irreversible eFuse burn/i)
+    expect(flasher.writes).toHaveLength(0)
+    expect(calls).not.toContain('POST /v1/enrollment-tokens')
+  })
+
+  it('refuses unsigned bootloader before minting, and allows signed opt-in SBv2 flash', async () => {
+    const bootSigned = signedSb2Binary()
+    const appSigned = signedSb2Binary()
+    const ptBytes = sb2PartitionTable()
+    const sb2Parts: Record<string, Uint8Array> = {
+      bootloader: bootSigned,
+      'partition-table': ptBytes,
+      app: appSigned,
+    }
+    const sb2Offsets: Record<string, number> = {
+      bootloader: 0x1000,
+      'partition-table': 0x10000,
+      app: 0x20000,
+    }
+    const built = await manifest({
+      partition_layout: 'ab-4m-sb2-v1',
+      config_partition: { label: 'ff_cfg', offset: 0x1a000, size: 4096 },
+      parts: await Promise.all(
+        Object.entries(sb2Parts).map(async ([name, bytes]) => ({
+          name,
+          offset: sb2Offsets[name]!,
+          size: bytes.length,
+          sha256: await sha256(bytes),
+        })),
+      ),
+    })
+
+    const unsignedBoot = new Uint8Array(8192).fill(0x00)
+    const builtUnsigned = await manifest({
+      ...built.builds[0]!,
+      parts: await Promise.all(
+        Object.entries({ ...sb2Parts, bootloader: unsignedBoot }).map(async ([name, bytes]) => ({
+          name,
+          offset: sb2Offsets[name]!,
+          size: bytes.length,
+          sha256: await sha256(bytes),
+        })),
+      ),
+    })
+
+    const routesUnsigned = await defaultRoutes({
+      'GET /v1/agent/manifest': () => json(builtUnsigned),
+      'GET /v1/agent/esp32/bootloader?layout=ab-4m-sb2-v1': () =>
+        new Response(unsignedBoot.slice(), { headers: { 'content-type': 'application/octet-stream' } }),
+      'GET /v1/agent/esp32/partition-table?layout=ab-4m-sb2-v1': () =>
+        new Response(ptBytes.slice(), { headers: { 'content-type': 'application/octet-stream' } }),
+      'GET /v1/agent/esp32/app?layout=ab-4m-sb2-v1': () =>
+        new Response(appSigned.slice(), { headers: { 'content-type': 'application/octet-stream' } }),
+    })
+    const { calls: callsUnsigned } = mockFetch(routesUnsigned)
+    const flasherUnsigned = new FakeFlasher(chipInfo())
+    const hookUnsigned = renderHook(() =>
+      useFlashBoard({ onSessionExpired: vi.fn(), createFlasher: async () => flasherUnsigned }),
+    )
+    await act(async () => {
+      await hookUnsigned.result.current.connect(921600)
+    })
+    await act(async () => {
+      await hookUnsigned.result.current.flash({
+        baudRate: 921600,
+        config: {
+          apiBase: 'https://fleet.example.com',
+          mqttUri: 'mqtts://fleet.example.com:8883',
+          link: 'wifi',
+          ssid: SSID,
+          psk: PASSPHRASE,
+        },
+        secureBoot: {
+          allowSecureBootV2: true,
+          confirmNewBoardEfuseBurn: true,
+          confirmSignedImages: true,
+          isExistingEnrollment: false,
+        },
+      })
+    })
+    expect(hookUnsigned.result.current.error).toMatch(/0xE7 0x02/)
+    expect(callsUnsigned).not.toContain('POST /v1/enrollment-tokens')
+    expect(flasherUnsigned.writes).toHaveLength(0)
+
+    const routesSigned = await defaultRoutes({
+      'GET /v1/agent/manifest': () => json(built),
+      'GET /v1/agent/esp32/bootloader?layout=ab-4m-sb2-v1': () =>
+        new Response(bootSigned.slice(), { headers: { 'content-type': 'application/octet-stream' } }),
+      'GET /v1/agent/esp32/partition-table?layout=ab-4m-sb2-v1': () =>
+        new Response(ptBytes.slice(), { headers: { 'content-type': 'application/octet-stream' } }),
+      'GET /v1/agent/esp32/app?layout=ab-4m-sb2-v1': () =>
+        new Response(appSigned.slice(), { headers: { 'content-type': 'application/octet-stream' } }),
+    })
+    mockFetch(routesSigned)
+    const flasherSigned = new FakeFlasher(chipInfo())
+    const hookSigned = renderHook(() =>
+      useFlashBoard({ onSessionExpired: vi.fn(), createFlasher: async () => flasherSigned }),
+    )
+    await act(async () => {
+      await hookSigned.result.current.connect(921600)
+    })
+    await act(async () => {
+      await hookSigned.result.current.flash({
+        baudRate: 921600,
+        config: {
+          apiBase: 'https://fleet.example.com',
+          mqttUri: 'mqtts://fleet.example.com:8883',
+          link: 'wifi',
+          ssid: SSID,
+          psk: PASSPHRASE,
+        },
+        secureBoot: {
+          allowSecureBootV2: true,
+          confirmNewBoardEfuseBurn: true,
+          confirmSignedImages: true,
+          isExistingEnrollment: false,
+        },
+      })
+    })
+    expect(hookSigned.result.current.error).toBeNull()
+    expect(flasherSigned.writes).toHaveLength(1)
+    expect(flasherSigned.writes[0]!.map((p) => p.address)).toEqual([0x1000, 0x10000, 0x1a000, 0x20000])
   })
 })

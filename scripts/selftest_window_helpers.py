@@ -11,6 +11,7 @@ import json
 import os
 import re
 import signal
+import ssl
 import subprocess
 import time
 import urllib.error
@@ -167,6 +168,7 @@ def read_password() -> str | None:
 class Api:
     base: str
     bearer: str | None = None
+    ca_cert: str | None = None
 
     def http(
         self,
@@ -184,11 +186,13 @@ class Api:
         if self.bearer is not None:
             request.add_header("Authorization", f"Bearer {self.bearer}")
         host = urllib.parse.urlsplit(self.base).hostname or ""
-        opener = (
-            urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            if host in ("127.0.0.1", "localhost", "::1")
-            else urllib.request.build_opener()
-        )
+        handlers: list[urllib.request.BaseHandler] = []
+        if host in ("127.0.0.1", "localhost", "::1"):
+            handlers.append(urllib.request.ProxyHandler({}))
+        if self.ca_cert:
+            ctx = ssl.create_default_context(cafile=self.ca_cert)
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        opener = urllib.request.build_opener(*handlers)
         try:
             with opener.open(request, timeout=30) as response:
                 raw, status, headers = response.read(), response.status, response.headers
@@ -291,9 +295,20 @@ def simulator_argv(board: Board, base: str, baseline: str) -> list[str]:
     ]
 
 
-def start_board(board: Board, base: str, baseline: str, password: str) -> None:
+def start_board(
+    board: Board,
+    base: str,
+    baseline: str,
+    password: str,
+    *,
+    ca_cert: str | None = None,
+) -> None:
     argv = simulator_argv(board, base, baseline)
     env = {**os.environ, "PYTHONPATH": "src", "FF_ADMIN_PASSWORD": password}
+    if ca_cert:
+        resolved_ca = str(Path(ca_cert).resolve())
+        env["SSL_CERT_FILE"] = resolved_ca
+        env["FF_CA_CERT"] = resolved_ca
     with board.log.open("wb") as log:
         board.process = subprocess.Popen(  # noqa: S603
             argv,

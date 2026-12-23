@@ -92,6 +92,7 @@ KNOWN_KEYS = (
     "power",
     "wake_s",
     "nets",
+    "ca",
 )
 
 # Known-network limits, retyped from `agent/components/fleetforge/include/ff_cfg.h` (`FF_CFG_MAX_NETS`, and the field
@@ -104,6 +105,7 @@ MAX_PSK_BYTES = 64
 MAX_URI_BYTES = 159
 MAX_TOKEN_BYTES = 127
 MAX_NTP_BYTES = 63
+MAX_CA_PEM_BYTES = 1023
 MAX_HB_S = 86400
 
 # The two the firmware cannot invent a default for: it has nowhere to enroll and nowhere
@@ -226,6 +228,8 @@ def describe(fields: dict[str, Any]) -> str:
                 for entry in value
             ]
             parts.append(f"{key}={shown!r}")
+        elif key == "ca" and isinstance(value, str):
+            parts.append(f"{key}=<{len(value.encode('utf-8'))} bytes PEM>")
         else:
             parts.append(f"{key}={value!r}")
     return ", ".join(parts)
@@ -243,6 +247,17 @@ def _nets_from_args(raw_nets: list[list[str]]) -> list[dict[str, str]]:
             entry["psk"] = values[1]
         nets.append(entry)
     return nets
+
+
+def _load_ca_pem(path: Path) -> str:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"cannot read --ca file {path}: {exc}") from exc
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        raise ConfigError(f"--ca file {path} is empty")
+    return normalized + "\n"
 
 
 def fields_from_args(args: argparse.Namespace) -> dict[str, Any]:
@@ -267,6 +282,8 @@ def fields_from_args(args: argparse.Namespace) -> dict[str, Any]:
         fields["wake_s"] = args.wake
     if args.net:
         fields["nets"] = _nets_from_args(args.net)
+    if getattr(args, "ca", None) is not None:
+        fields["ca"] = _load_ca_pem(args.ca)
     return fields
 
 
@@ -370,6 +387,22 @@ def _validate_endpoints(fields: dict[str, Any]) -> None:
             )
 
 
+def _validate_ca(fields: dict[str, Any]) -> None:
+    ca = fields.get("ca")
+    if ca is None:
+        return
+    if not isinstance(ca, str) or not ca.isascii():
+        raise ConfigError("ca must be an ASCII PEM certificate string")
+    if _utf8_len(ca) > MAX_CA_PEM_BYTES:
+        raise ConfigError(f"ca must be at most {MAX_CA_PEM_BYTES} bytes")
+    if "PRIVATE KEY" in ca:
+        raise ConfigError("ca must be a public PEM certificate, never a private key")
+    begin = ca.find("-----BEGIN CERTIFICATE-----")
+    end = ca.find("-----END CERTIFICATE-----")
+    if begin < 0 or end <= begin:
+        raise ConfigError("ca must contain a PEM CERTIFICATE block")
+
+
 def validate(fields: dict[str, Any]) -> None:
     """Refuse a config the *server* or the firmware would refuse, before it is flashed.
 
@@ -388,6 +421,7 @@ def validate(fields: dict[str, Any]) -> None:
     _validate_string_caps(fields)
     _validate_networks(fields)
     _validate_endpoints(fields)
+    _validate_ca(fields)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -424,6 +458,12 @@ def main(argv: list[str] | None = None) -> int:
         metavar=("SSID", "PSK"),
         help="another known network, after --ssid, in priority order (repeatable; at most "
         f"{MAX_NETWORKS} networks in all). Omit PSK for an open network.",
+    )
+    parser.add_argument(
+        "--ca",
+        type=Path,
+        default=None,
+        help=f"optional local-CA PEM certificate file (<= {MAX_CA_PEM_BYTES} bytes, S-4)",
     )
     parser.add_argument(
         "--print", dest="show", action="store_true", help="decode a written blob back"

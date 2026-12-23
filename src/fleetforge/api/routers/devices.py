@@ -61,6 +61,7 @@ from fleetforge.broker import BrokerProvisioningError, CommandPublishError, cfg_
 from fleetforge.clock import now_utc
 from fleetforge.db.models import Device, DeviceGroup, Project, ProjectRole
 from fleetforge.deploys import DeploySnapshot, latest_deploys
+from fleetforge.device_certs import refresh_crl_best_effort, revoke_all_device_certificates
 from fleetforge.device_commands import latest_commands
 from fleetforge.device_logs import read_tail
 from fleetforge.events import DeviceEvent, EventType, emit
@@ -465,9 +466,10 @@ async def update_device(
     fields = body.model_fields_set
     cfg_publish_args: tuple[int, bool] | None = None
     changed: set[str] = set()
+    revoked_certs = 0
 
     async with sessionmaker() as session:
-        device = await _live_device_or_404(session, device_id)
+        device = await _live_device_or_404(session, device_id, for_update=True)
         await check_project_access(
             session,
             admin,
@@ -505,6 +507,9 @@ async def update_device(
             )
             if "project" in changed:
                 await purge_device_surfaces(session, device_id)
+                revoked_certs = await revoke_all_device_certificates(
+                    session, device_id=device_id, reason="project_transfer", now=now
+                )
             if "stay_awake" in changed or "project" in changed:
                 proj = await session.get(Project, device.project_id)
                 cfg_publish_args = (proj.secrets_rev if proj is not None else 0, device.stay_awake)
@@ -521,6 +526,11 @@ async def update_device(
                         status.HTTP_404_NOT_FOUND, f"no such group: {body.group_id}"
                     ) from None
                 raise HTTPException(status.HTTP_409_CONFLICT, "device update conflict") from None
+
+    if revoked_certs:
+        # Separate session so a CRL-publish rollback cannot expire the detached `device` row.
+        async with sessionmaker() as crl_session:
+            await refresh_crl_best_effort(crl_session, settings=settings, now=now)
 
     if cfg_publish_args is not None:
         secrets_rev, stay_awake = cfg_publish_args
@@ -557,9 +567,11 @@ def _no_such_device(device_id: str) -> HTTPException:
     return HTTPException(status.HTTP_404_NOT_FOUND, f"no such device: {device_id}")
 
 
-async def _live_device_or_404(session: AsyncSession, device_id: str) -> Device:
+async def _live_device_or_404(
+    session: AsyncSession, device_id: str, *, for_update: bool = False
+) -> Device:
     """The device, or the PATCH route's 404 for an unknown or decommissioned one."""
-    device = await session.get(Device, device_id)
+    device = await session.get(Device, device_id, with_for_update=for_update)
     if device is None or device.decommissioned_at is not None:
         raise _no_such_device(device_id)
     return device
@@ -601,7 +613,14 @@ async def _decommission_device_impl(
         logger.warning("dn/cfg retained clear skipped or failed for %s", device_id)
 
     async with sessionmaker() as session:
-        device = await _live_device_or_404(session, device_id)
+        device = await _live_device_or_404(session, device_id, for_update=True)
+        await check_project_access(
+            session,
+            admin,
+            device.project_id,
+            min_role=ProjectRole.OPERATOR,
+            not_found=_no_such_device(device_id),
+        )
         device.decommissioned_at = now
         device.presence_reported = None
         device.broker_provisioned_at = None
@@ -610,6 +629,9 @@ async def _decommission_device_impl(
         device.is_dev = False
         device.group_id = None
         await purge_device_surfaces(session, device_id)
+        revoked_certs = await revoke_all_device_certificates(
+            session, device_id=device_id, reason="decommissioned", now=now
+        )
 
         await emit(
             session,
@@ -631,6 +653,10 @@ async def _decommission_device_impl(
             window_s=settings.fault_window_s,
             confirm_timeout_s=settings.confirm_timeout_s,
         )
+
+    if revoked_certs:
+        async with sessionmaker() as crl_session:
+            await refresh_crl_best_effort(crl_session, settings=settings, now=now)
 
     logger.info("device %s decommissioned by %s", device_id, admin.token_id)
     return summary

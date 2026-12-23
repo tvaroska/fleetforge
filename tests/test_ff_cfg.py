@@ -639,3 +639,71 @@ class TestStatusStatesMatchTheSpec:
             "cancelled",  # R5-fw-4: the cancel verb (R5-spec-1 D4, Patch A3)
             "awaiting_safe_window",  # R5-fw-5: the safe-window wait (R5-spec-1 D7, D12)
         }
+
+
+class TestLocalCaTrustAnchor:
+    """S-4: optional `ca` PEM trust anchor across Python, TypeScript, and C."""
+
+    SAMPLE_CA = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+
+    def test_cap_parity_and_no_struct_bloat(self) -> None:
+        header = FF_CFG_H.read_text(encoding="utf-8")
+        ts = FF_CFG_TS.read_text(encoding="utf-8")
+        assert "#define FF_CFG_MAX_CA_PEM 1024" in header
+        assert ff_cfg.MAX_CA_PEM_BYTES == 1023
+        assert "export const MAX_CA_PEM_BYTES = 1023" in ts
+        assert "ca" in ff_cfg.KNOWN_KEYS
+        assert "'ca'" in ts
+        # Must live in static storage in ff_cfg.c, never inside stack-allocated ff_cfg_t.
+        assert "char ca[" not in header
+        assert "static char s_ca_pem[FF_CFG_MAX_CA_PEM];" in FF_CFG_C.read_text(encoding="utf-8")
+
+    def test_cli_round_trip_crlf_normalization_and_describe(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        ca_file = tmp_path / "ca.pem"
+        ca_file.write_bytes(b"  -----BEGIN CERTIFICATE-----\r\nMIIB\r\n-----END CERTIFICATE-----  ")
+        out = tmp_path / "cfg.bin"
+        rc = ff_cfg.main(
+            [
+                "--out",
+                str(out),
+                "--api-base",
+                "https://192.168.1.50:8443",
+                "--mqtt-uri",
+                "mqtts://192.168.1.50:8884",
+                "--link",
+                "ethernet",
+                "--ca",
+                str(ca_file),
+                "--print",
+            ]
+        )
+        assert rc == 0
+        decoded = ff_cfg.decode(out.read_bytes())
+        assert decoded["ca"] == self.SAMPLE_CA
+        shown = capsys.readouterr().out
+        assert f"ca=<{len(self.SAMPLE_CA)} bytes PEM>" in shown
+        assert "BEGIN CERTIFICATE" not in shown
+
+    @pytest.mark.parametrize(
+        "bad_ca",
+        [
+            "not a pem",
+            "-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\né\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\n" + "A" * 1000 + "\n-----END CERTIFICATE-----\n",
+            123,
+        ],
+    )
+    def test_validate_rejects_bad_ca(self, bad_ca: Any) -> None:
+        with pytest.raises(ff_cfg.ConfigError):
+            ff_cfg.validate(
+                {
+                    "api_base": "https://192.168.1.50:8443",
+                    "mqtt_uri": "mqtts://192.168.1.50:8884",
+                    "link": "ethernet",
+                    "ca": bad_ca,
+                }
+            )

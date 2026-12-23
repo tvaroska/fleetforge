@@ -52,6 +52,21 @@ build-docker:
     @ls -lh build/{{app_name}}.bin
     @echo "Built {{app_name}} {{version}} ({{target}}, layout ab-4m-v1)"
 
+# Opt-in Hardware Secure Boot v2 build (new boards only, irreversible eFuse burn; sign externally).
+build-docker-secureboot:
+    docker run --rm -u $(id -u):$(id -g) \
+        -v "{{justfile_directory()}}":/w -w /w \
+        -e HOME=/tmp \
+        {{idf_image}} \
+        bash -euo pipefail -c '. $IDF_PATH/export.sh && DEFAULTS="sdkconfig.defaults;sdkconfig.secureboot" && if [ "{{target}}" = "esp32" ]; then DEFAULTS="${DEFAULTS};sdkconfig.secureboot.esp32"; fi && idf.py -B build-sb2 -DIDF_TARGET={{target}} -DSDKCONFIG_DEFAULTS="$DEFAULTS" build'
+    @ls -lh build-sb2/{{app_name}}.bin
+    @echo "Built {{app_name}} {{version}} ({{target}}, layout ab-4m-sb2-v1 — sign bootloader + app externally before flashing)"
+
+# Sign Secure Boot v2 bootloader + app binaries externally using espsecure.py (keyfile outside repo)
+sign-secureboot keyfile:
+    espsecure.py sign_data --version 2 --keyfile "{{keyfile}}" --output build-sb2/bootloader/bootloader.signed.bin build-sb2/bootloader/bootloader.bin
+    espsecure.py sign_data --version 2 --keyfile "{{keyfile}}" --output build-sb2/{{app_name}}.signed.bin build-sb2/{{app_name}}.bin
+
 # Upload build/{{APP_NAME}}.bin with Git provenance to Fleetforge (pass --deploy dev or --deploy all)
 push *args:
     {{ff_cli}} \

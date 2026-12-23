@@ -528,3 +528,112 @@ Two more things worth knowing before you lose an hour:
 * **`tests/test_object_store_minio.py` skips itself** when nothing answers on
   `localhost:9000`. A green `just test` thus does *not* mean the real backend was
   exercised — run `just minio-up` first, and check the run does not say `3 skipped`.
+
+## Local-CA TLS (DNS-free LAN) and optional per-device mTLS
+
+For self-hosted LAN or air-gapped stacks without public DNS or ACME, `fleetforge tls init`
+mints an ECDSA P-256 root CA (under the 1023-byte `ff_cfg` `ca` cap), a DNS/IP SAN server
+leaf (`localhost` and `127.0.0.1` included unless `--no-default-sans` is passed),
+`fullchain.pem`, and an initial empty `crl/crl.pem` (with an RFC 5280 `CRLNumber`
+extension). Private keys are written `0600` (inside a `0700` output directory; `crl/` is
+`0755`) and never printed.
+
+```bash
+uv run python -m fleetforge.cli tls init \
+  --out-dir ./secrets/tls \
+  --host fleetforge.local \
+  --ip 192.168.1.50
+
+# Re-issue only the server leaf later without re-flashing boards' CA anchor:
+uv run python -m fleetforge.cli tls init \
+  --out-dir ./secrets/tls --ip 192.168.1.50 --reuse-ca --force
+```
+
+Start the TLS overlay (HTTPS on `${FF_HTTPS_PORT:-8443}`, MQTTS on `${FF_MQTTS_PORT:-8884}`;
+set `FF_MQTT_PORT=1883 FF_MQTTS_PORT=8883` if you want MQTTS on standard port 8883):
+
+```bash
+# Ensure non-root container UIDs (nginx 101, mosquitto 1883) can read server.key
+# via your host group/ACL before starting. The overlay mounts individual files only:
+# ca.key is never mounted into any container (only crl/ is mounted writable on api).
+FF_PUBLIC_BASE_URL=https://192.168.1.50:8443 \
+  docker compose -f docker-compose.yml -f docker/docker-compose.tls.yml up -d
+```
+
+Bake the public `ca.pem` trust anchor into a board's `ff_cfg` partition (firmware uses
+`ca` instead of the Mozilla bundle when present; note that if `GET /v1/artifact/{sha}/bin`
+redirects to an external HTTPS object store such as GCS, that store must be trusted by the
+same CA or served over your local MinIO/reverse proxy):
+
+```bash
+python3 agent/tools/ff_cfg.py \
+  --out .qemu/ff_cfg.bin \
+  --api-base https://192.168.1.50:8443 \
+  --mqtt-uri mqtts://192.168.1.50:8884 \
+  --ssid "<SSID>" --psk "<PSK>" \
+  --token "<ffe_...>" \
+  --ca ./secrets/tls/ca.pem
+```
+
+Run the self-test window E2E harness against the local-CA HTTPS endpoint (it forwards
+`SSL_CERT_FILE` and `FF_CA_CERT` to the simulated boards):
+
+```bash
+uv run python scripts/selftest_window_e2e.py \
+  https://127.0.0.1:8443 /tmp/ff-r5-tls --ca-cert ./secrets/tls/ca.pem
+```
+
+### Optional per-device X.509 mTLS (S-3)
+
+Enable per-device client certificates on Mosquitto (`require_certificate true`,
+`use_identity_as_username true`, `crlfile`) and HTTPS artifact downloads
+(`MTLS_ARTIFACT_MODE=optional|required`):
+
+```bash
+MTLS_PROXY_SECRET="$(openssl rand -hex 32)"
+printf 'proxy_set_header X-FF-MTLS-Proxy-Token "%s";\n' "$MTLS_PROXY_SECRET" \
+  > ./secrets/tls/mtls-proxy-token.conf
+chmod 0640 ./secrets/tls/mtls-proxy-token.conf
+
+# In .env (base64-encoded PEM avoids multiline quoting issues):
+#   MTLS_ENABLED=true
+#   MTLS_CA_CERT_PEM=$(base64 -w0 ./secrets/tls/ca.pem)
+#   MTLS_CA_KEY_PEM=$(base64 -w0 ./secrets/tls/ca.key)
+#   MTLS_ARTIFACT_MODE=required
+#   MTLS_PROXY_SECRET=<same hex secret>
+#   FF_NGINX_TLS_CONF=nginx-mtls.conf
+#   FF_MOSQUITTO_TLS_CONF=mosquitto-mtls.conf
+#   FF_MTLS_PROXY_TOKEN_CONF=./secrets/tls/mtls-proxy-token.conf
+
+docker compose -f docker-compose.yml -f docker/docker-compose.tls.yml up -d
+```
+
+When `FF_MTLS_PROXY_TOKEN_CONF` is unset, the overlay mounts
+`docker/tls/mtls-proxy-token.empty.conf`, which strips `X-FF-MTLS-Proxy-Token`.
+For strict mTLS, also firewall or stop Traefik's plaintext `FF_MQTT_PORT` and
+`FF_HTTP_PORT` listeners so clients cannot bypass `FF_MQTTS_PORT` / `FF_HTTPS_PORT`.
+
+* **Enroll:** build firmware with `CONFIG_FF_MTLS_ENABLED=y` (or pass `csr_pem` to
+  `POST /v1/enroll`). The server strips all CSR subject/extension claims and signs a
+  `clientAuth` leaf with `CN=<device_id>`.
+* **Rotate & revoke:** operators use `GET /v1/devices/{id}/certs`,
+  `POST /v1/devices/{id}/certs/rotate`, and
+  `POST /v1/devices/{id}/certs/{serial_hex}/revoke`; enrolled boards can self-rotate via
+  `POST /v1/device-certs/rotate` (HTTP Basic). Decommissioning, project transfer, and
+  re-enrollment automatically revoke active certificates and rewrite `MTLS_CRL_PATH`.
+* **CRL refresh & reload:** `api` mounts only `./secrets/tls/crl` (`rw`,
+  `MTLS_CRL_PATH=/etc/fleetforge/crl/crl.pem`; ensure `api`'s `appuser` can write inside
+  `./secrets/tls/crl/`), rewrites the CRL on revocation, and runs a background refresh on
+  startup and every `max(60s, MTLS_CRL_TTL_HOURS * 3600 / 3)`. `nginx-mtls.conf`
+  intentionally omits `ssl_crl` because `GET /v1/artifact/{sha}/bin` checks live
+  revocation in Postgres on every request (and rejects `proto=http` when
+  `MTLS_ARTIFACT_MODE=required`), avoiding stale-CRL `400` responses. Because `api` does
+  not signal the broker container, send `SIGHUP` to `mosquitto` after a revocation or
+  periodic refresh (and disconnect any already-open session if immediate cutoff is
+  needed; with `use_identity_as_username true`, Mosquitto 2.0.22 accepts cert-only
+  connections without checking the dynsec password, so CRL reload is required to block a
+  revoked certificate on MQTTS even after `key_compromise` clears `mqtt_password_hash`):
+
+```bash
+docker compose kill -s HUP mosquitto
+```

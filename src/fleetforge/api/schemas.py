@@ -321,6 +321,7 @@ class EnrollRequest(BaseModel):
     capabilities: list[str] = Field(default_factory=list, max_length=32)
     sub_versions: dict[str, str] | None = None
     safe_mode: bool | None = None
+    csr_pem: str | None = Field(default=None, max_length=8192)
 
     @field_validator("device_id", "parent_device_id")
     @classmethod
@@ -379,11 +380,19 @@ class EnrollRequest(BaseModel):
 
 
 class EnrollResponse(BaseModel):
-    """Exactly the three fields `spec/device-protocol.md` step 4 promises."""
+    """The three fields `spec/device-protocol.md` step 4 promises, plus optional mTLS fields.
+
+    `POST /v1/enroll` sets `response_model_exclude_none=True`, so the four mTLS fields
+    are absent from the wire JSON unless the caller submitted `csr_pem`.
+    """
 
     device_id: str
     mqtt_username: str
     mqtt_password: str
+    client_cert_pem: str | None = None
+    ca_cert_pem: str | None = None
+    cert_serial: str | None = None
+    cert_expires_at: dt.datetime | None = None
 
 
 NAME_MAX_LENGTH = 64

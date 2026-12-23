@@ -32,4 +32,12 @@ ESP-IDF 5.5 firmware for `{{TARGET}}` managed over the air by [Fleetforge](https
    just secrets set api_url https://example.com/api
    ```
 
+## Opt-in Hardware Secure Boot v2 (`ab-4m-sb2-v1`, new boards only)
+
+> **Warning:** Hardware Secure Boot v2 burns a **one-way, irreversible eFuse** on first boot. It applies **only to newly flashed boards** and can **never** be OTA-upgraded onto existing `ab-4m-v1` boards.
+
+1. Keep your Secure Boot v2 signing key **outside** this repository (`espsecure.py generate_signing_key --version 2 ...`).
+2. Build unsigned SBv2 artifacts with `just build-docker-secureboot` (uses `sdkconfig.secureboot` and `partitions.secureboot.csv` at `0x10000`) and sign externally with `just sign-secureboot /path/to/sb2-key.pem`.
+3. Adopt the `ab-4m-sb2-v1` partition table fingerprint in Fleetforge via `/v1/partition-profiles` (PATCH `/v1/partition-profiles/{sha256}`) before pushing `ab-4m-sb2-v1` OTA artifacts.
+
 See `AGENTS.md` for the complete Fleetforge C API reference, rollback safety rules, and hardware DRAM budget.

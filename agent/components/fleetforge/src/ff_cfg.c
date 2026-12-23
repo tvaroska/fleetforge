@@ -27,11 +27,13 @@
  */
 
 #include "ff_cfg.h"
+#include "ff_cfg_internal.h"
 
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "cJSON.h"
 #include "esp_crc.h"
@@ -39,6 +41,58 @@
 #include "esp_partition.h"
 
 static const char *TAG = "ff-cfg";
+
+/* Optional local-CA PEM trust anchor (`ca`, S-4). Static rather than embedded in ff_cfg_t
+ * so stack-allocated ff_cfg_t instances stay under -Wframe-larger-than=1024. */
+static char s_ca_pem[FF_CFG_MAX_CA_PEM];
+static char s_api_base[FF_CFG_MAX_URI];
+
+static esp_err_t copy_string(const cJSON *root, const char *key, char *dest, size_t cap,
+                             bool required);
+
+static esp_err_t parse_ca(const cJSON *root)
+{
+    static const char k_begin[] = "-----BEGIN CERTIFICATE-----";
+    static const char k_end[] = "-----END CERTIFICATE-----";
+    s_ca_pem[0] = '\0';
+    esp_err_t err = copy_string(root, "ca", s_ca_pem, sizeof(s_ca_pem), false);
+    if (err != ESP_OK) {
+        s_ca_pem[0] = '\0';
+        return err;
+    }
+    if (s_ca_pem[0] == '\0') {
+        return ESP_OK;
+    }
+    for (size_t i = 0; s_ca_pem[i] != '\0'; i++) {
+        unsigned char ch = (unsigned char)s_ca_pem[i];
+        if (ch > 0x7eU || (ch < 0x20U && ch != '\n' && ch != '\r')) {
+            ESP_LOGE(TAG, "config key 'ca' must be printable ASCII PEM");
+            s_ca_pem[0] = '\0';
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+    const char *p = s_ca_pem;
+    while (*p == ' ' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    const char *begin = strstr(p, k_begin);
+    const char *end = strstr(p, k_end);
+    bool valid = strstr(s_ca_pem, "PRIVATE KEY") == NULL && begin == p && end != NULL &&
+                 end > begin && strstr(begin + sizeof(k_begin) - 1U, k_begin) == NULL;
+    if (valid) {
+        const char *tail = end + sizeof(k_end) - 1U;
+        while (*tail == ' ' || *tail == '\r' || *tail == '\n') {
+            tail++;
+        }
+        valid = (*tail == '\0');
+    }
+    if (!valid) {
+        ESP_LOGE(TAG, "config key 'ca' must be a single PEM certificate (never a private key)");
+        s_ca_pem[0] = '\0';
+        return ESP_ERR_INVALID_ARG;
+    }
+    return ESP_OK;
+}
 
 /* Little-endian, packed, byte-for-byte the header agent/tools/ff_cfg.py writes. The
  * static assert is the third leg of the contract (python struct / this struct / the
@@ -166,6 +220,7 @@ static esp_err_t parse_nets(const cJSON *root, ff_cfg_t *out)
 
 static esp_err_t parse_payload(const char *payload, size_t length, ff_cfg_t *out)
 {
+    s_ca_pem[0] = '\0';
     cJSON *root = cJSON_ParseWithLength(payload, length);
     if (root == NULL) {
         ESP_LOGE(TAG, "config payload is not JSON");
@@ -240,7 +295,16 @@ static esp_err_t parse_payload(const char *payload, size_t length, ff_cfg_t *out
         goto done;
     }
 
+    if ((err = parse_ca(root)) != ESP_OK)
+        goto done;
+    out->ca_pem = s_ca_pem[0] != '\0' ? s_ca_pem : NULL;
+    snprintf(s_api_base, sizeof(s_api_base), "%s", out->api_base);
+
 done:
+    if (err != ESP_OK) {
+        s_ca_pem[0] = '\0';
+        s_api_base[0] = '\0';
+    }
     cJSON_Delete(root);
     return err;
 }
@@ -250,6 +314,8 @@ esp_err_t ff_cfg_load(ff_cfg_t *out)
     if (out == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+    s_ca_pem[0] = '\0';
+    s_api_base[0] = '\0';
 
     const esp_partition_t *part = esp_partition_find_first(
         ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)FF_CFG_PARTITION_SUBTYPE,
@@ -376,7 +442,49 @@ void ff_cfg_log(const ff_cfg_t *cfg)
     ESP_LOGI(TAG, "  ntp       %s", cfg->ntp[0] ? cfg->ntp : "(disabled)");
     ESP_LOGI(TAG, "  hb_s      %d", cfg->hb_s);
     ESP_LOGI(TAG, "  power     %s (wake_s %d)", cfg->power, cfg->wake_s);
+    if (s_ca_pem[0] != '\0') {
+        ESP_LOGI(TAG, "  ca        custom (%u bytes)", (unsigned)strlen(s_ca_pem));
+    }
     /* Lengths only. A serial console is shoulder-surfable and often logged to a file. */
     ESP_LOGI(TAG, "  secrets   token %u chars, passphrase %u chars (never printed)",
              (unsigned)strlen(cfg->token), (unsigned)strlen(cfg->nets[0].psk));
+}
+
+const char *ff_cfg_ca_pem(void)
+{
+    return s_ca_pem[0] != '\0' ? s_ca_pem : NULL;
+}
+
+size_t ff_cfg_ca_pem_len(void)
+{
+    return s_ca_pem[0] != '\0' ? strlen(s_ca_pem) : 0U;
+}
+
+const char *ff_cfg_api_base(void)
+{
+    return s_api_base[0] != '\0' ? s_api_base : NULL;
+}
+
+static size_t origin_len(const char *url)
+{
+    if (url == NULL) {
+        return 0U;
+    }
+    const char *sep = strstr(url, "://");
+    if (sep == NULL || sep == url) {
+        return 0U;
+    }
+    const char *auth = sep + 3;
+    size_t auth_len = strcspn(auth, "/?#\\");
+    if (auth_len == 0U) {
+        return 0U;
+    }
+    return (size_t)(auth - url) + auth_len;
+}
+
+bool ff_cfg_same_origin(const char *url_a, const char *url_b)
+{
+    size_t len_a = origin_len(url_a);
+    size_t len_b = origin_len(url_b);
+    return len_a > 0U && len_a == len_b && strncasecmp(url_a, url_b, len_a) == 0;
 }

@@ -239,6 +239,9 @@ _CLEANUP_BLOCK_SQL = """
 DO $$
 BEGIN
     DELETE FROM partition_profiles WHERE origin <> 'builtin';
+    DELETE FROM mcp_mrtr_nonces;
+    DELETE FROM mcp_tasks;
+    DELETE FROM device_certificates;
     DELETE FROM surface_idem;
     DELETE FROM surface_actions;
     DELETE FROM device_surfaces;

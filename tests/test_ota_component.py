@@ -57,6 +57,7 @@ PRIVATE_WHOLE_HEADERS = ("ff_ota.h", "ff_delta.h", "ff_txn.h", "ff_net_adapter.h
 INTERNAL_HEADERS = tuple(
     f"ff_{name}_internal.h"
     for name in (
+        "cfg",
         "identity",
         "log",
         "mqtt",

@@ -26,8 +26,29 @@
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "ff_cfg_internal.h"
 #include "ff_identity_internal.h"
+#include "ff_store_internal.h"
 #include "ff_time_internal.h"
+#if defined(__has_include)
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+#endif
+
+#if defined(CONFIG_FF_MTLS_ENABLED) && CONFIG_FF_MTLS_ENABLED
+#include "esp_random.h"
+#include "mbedtls/build_info.h"
+#include "mbedtls/ecp.h"
+#include "mbedtls/md.h"
+#include "mbedtls/pk.h"
+#include "mbedtls/platform_util.h"
+#include "mbedtls/x509_csr.h"
+#if !defined(MBEDTLS_X509_CSR_WRITE_C) || !defined(MBEDTLS_PK_WRITE_C) || \
+    !defined(MBEDTLS_PEM_WRITE_C) || !defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED)
+#error "CONFIG_FF_MTLS_ENABLED requires mbedTLS X509_CSR_WRITE_C, PK_WRITE_C, PEM_WRITE_C, and SECP256R1"
+#endif
+#endif
 
 static const char *TAG = "ff-enroll";
 
@@ -36,7 +57,11 @@ static const char *TAG = "ff-enroll";
 
 /* The response body is three short strings; anything larger is not an enroll response and
  * is refused rather than grown into. */
+#if defined(CONFIG_FF_MTLS_ENABLED) && CONFIG_FF_MTLS_ENABLED
+#define ENROLL_MAX_RESPONSE 6144
+#else
 #define ENROLL_MAX_RESPONSE 2048
+#endif
 
 /* SPLIT LITERAL ON PURPOSE — DO NOT "TIDY" THIS INTO ONE STRING.
  * tests/test_agent_partitions.py::test_agent_holds_no_credential greps every file under
@@ -106,6 +131,86 @@ static esp_err_t take_string(const cJSON *root, const char *key, char *out, size
     return ESP_OK;
 }
 
+#if defined(CONFIG_FF_MTLS_ENABLED) && CONFIG_FF_MTLS_ENABLED
+typedef struct {
+    mbedtls_pk_context pk;
+    mbedtls_x509write_csr csr;
+    char subject[32];
+    char csr_pem[1024];
+    char key_pem[FF_STORE_MAX_TLS_KEY];
+} mtls_csr_scratch_t;
+
+static int ff_enroll_rng(void *ctx, unsigned char *buf, size_t len)
+{
+    (void)ctx;
+    esp_fill_random(buf, len);
+    return 0;
+}
+
+/* Generate a fresh ECDSA P-256 keypair + PKCS#10 CSR on the heap (keeping the stack frame
+ * well under 1024 B) and inject `csr_pem` into `*body_io`. Caller frees `*key_pem_out`. */
+static esp_err_t attach_mtls_csr(char **body_io, char **key_pem_out)
+{
+    mtls_csr_scratch_t *s = calloc(1, sizeof(*s));
+    if (s == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    mbedtls_pk_init(&s->pk);
+    mbedtls_x509write_csr_init(&s->csr);
+    esp_err_t rc = ESP_FAIL;
+
+    if (mbedtls_pk_setup(&s->pk, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) != 0 ||
+        mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(s->pk), ff_enroll_rng,
+                            NULL) != 0) {
+        ESP_LOGE(TAG, "cannot generate mTLS P-256 keypair");
+        goto out;
+    }
+    snprintf(s->subject, sizeof(s->subject), "CN=%s", ff_device_id());
+    mbedtls_x509write_csr_set_md_alg(&s->csr, MBEDTLS_MD_SHA256);
+    mbedtls_x509write_csr_set_key(&s->csr, &s->pk);
+    if (mbedtls_x509write_csr_set_subject_name(&s->csr, s->subject) != 0 ||
+        mbedtls_x509write_csr_pem(&s->csr, (unsigned char *)s->csr_pem, sizeof(s->csr_pem),
+                                  ff_enroll_rng, NULL) != 0 ||
+        mbedtls_pk_write_key_pem(&s->pk, (unsigned char *)s->key_pem, sizeof(s->key_pem)) != 0) {
+        ESP_LOGE(TAG, "cannot encode mTLS CSR");
+        goto out;
+    }
+
+    cJSON *req = cJSON_Parse(*body_io);
+    if (req == NULL || cJSON_AddStringToObject(req, "csr_pem", s->csr_pem) == NULL) {
+        cJSON_Delete(req);
+        rc = ESP_ERR_NO_MEM;
+        goto out;
+    }
+    char *updated = cJSON_PrintUnformatted(req);
+    cJSON_Delete(req);
+    if (updated == NULL) {
+        rc = ESP_ERR_NO_MEM;
+        goto out;
+    }
+    char *key_copy = calloc(1, FF_STORE_MAX_TLS_KEY);
+    if (key_copy == NULL) {
+        mbedtls_platform_zeroize(updated, strlen(updated));
+        free(updated);
+        rc = ESP_ERR_NO_MEM;
+        goto out;
+    }
+    strlcpy(key_copy, s->key_pem, FF_STORE_MAX_TLS_KEY);
+    mbedtls_platform_zeroize(*body_io, strlen(*body_io));
+    free(*body_io);
+    *body_io = updated;
+    *key_pem_out = key_copy;
+    rc = ESP_OK;
+
+out:
+    mbedtls_x509write_csr_free(&s->csr);
+    mbedtls_pk_free(&s->pk);
+    mbedtls_platform_zeroize(s, sizeof(*s));
+    free(s);
+    return rc;
+}
+#endif
+
 esp_err_t ff_enroll(const ff_cfg_t *cfg, ff_cred_t *out)
 {
     if (cfg->token[0] == '\0') {
@@ -125,19 +230,32 @@ esp_err_t ff_enroll(const ff_cfg_t *cfg, ff_cred_t *out)
     if (body == NULL) {
         return ESP_ERR_NO_MEM;
     }
+#if defined(CONFIG_FF_MTLS_ENABLED) && CONFIG_FF_MTLS_ENABLED
+    char *mtls_key_pem = NULL;
+    esp_err_t csr_err = attach_mtls_csr(&body, &mtls_key_pem);
+    if (csr_err != ESP_OK) {
+        memset(body, 0, strlen(body));
+        free(body);
+        return csr_err;
+    }
+#endif
 
+    const char *ca_pem = ff_cfg_ca_pem();
     esp_http_client_config_t config = {
         .url = url,
         .method = HTTP_METHOD_POST,
         .timeout_ms = ENROLL_TIMEOUT_MS,
-        /* The Mozilla root bundle IDF ships. The API is behind Traefik with a Let's
-         * Encrypt certificate (DECISIONS.md, R0-infra-3), so there is no private CA to
-         * pin at R0 — and a `http://` api_base (the QEMU lab) simply never gets here. */
-        .crt_bundle_attach = esp_crt_bundle_attach,
+        .cert_pem = ca_pem,
+        .crt_bundle_attach = ca_pem != NULL ? NULL : esp_crt_bundle_attach,
         .disable_auto_redirect = true,
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (client == NULL) {
+#if defined(CONFIG_FF_MTLS_ENABLED) && CONFIG_FF_MTLS_ENABLED
+        mbedtls_platform_zeroize(mtls_key_pem, FF_STORE_MAX_TLS_KEY);
+        free(mtls_key_pem);
+#endif
+        memset(body, 0, strlen(body));
         free(body);
         return ESP_FAIL;
     }
@@ -209,8 +327,8 @@ esp_err_t ff_enroll(const ff_cfg_t *cfg, ff_cred_t *out)
     if (rc == ESP_OK) {
         rc = take_string(root, KEY_MQTT_SECRET, out->mqtt_pass, sizeof(out->mqtt_pass));
     }
-    cJSON_Delete(root);
     if (rc != ESP_OK) {
+        cJSON_Delete(root);
         memset(out, 0, sizeof(*out));
         goto done;
     }
@@ -222,14 +340,38 @@ esp_err_t ff_enroll(const ff_cfg_t *cfg, ff_cred_t *out)
         ESP_LOGE(TAG, "the server enrolled '%s' but this board is '%s' — refusing a "
                       "credential that is not ours",
                  out->device_id, ff_device_id());
+        cJSON_Delete(root);
         memset(out, 0, sizeof(*out));
         rc = ESP_ERR_INVALID_RESPONSE;
         goto done;
     }
+#if defined(CONFIG_FF_MTLS_ENABLED) && CONFIG_FF_MTLS_ENABLED
+    const cJSON *cert_item = cJSON_GetObjectItemCaseSensitive(root, "client_cert_pem");
+    if (!cJSON_IsString(cert_item) || cert_item->valuestring[0] == '\0') {
+        ESP_LOGE(TAG, "enroll response omitted client_cert_pem with CONFIG_FF_MTLS_ENABLED=y");
+        cJSON_Delete(root);
+        memset(out, 0, sizeof(*out));
+        rc = ESP_ERR_INVALID_RESPONSE;
+        goto done;
+    }
+    rc = ff_store_save_mtls(cert_item->valuestring, mtls_key_pem);
+    if (rc != ESP_OK) {
+        cJSON_Delete(root);
+        memset(out, 0, sizeof(*out));
+        goto done;
+    }
+#endif
+    cJSON_Delete(root);
     strlcpy(out->api_base, cfg->api_base, sizeof(out->api_base));
     ff_time_iso8601(out->enrolled_at, sizeof(out->enrolled_at));
 
 done:
+#if defined(CONFIG_FF_MTLS_ENABLED) && CONFIG_FF_MTLS_ENABLED
+    if (mtls_key_pem != NULL) {
+        mbedtls_platform_zeroize(mtls_key_pem, FF_STORE_MAX_TLS_KEY);
+        free(mtls_key_pem);
+    }
+#endif
     if (response != NULL) {
         /* The password was in here. Do not leave it in a freed heap block. */
         memset(response, 0, ENROLL_MAX_RESPONSE + 1);

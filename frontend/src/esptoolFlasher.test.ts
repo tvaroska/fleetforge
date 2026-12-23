@@ -58,7 +58,11 @@ vi.mock('esptool-js', () => {
 })
 
 import { createEsptoolFlasher } from './esptoolFlasher'
-import { BUILT_IN_PORT } from './flasher'
+import {
+  BUILT_IN_PORT,
+  EfuseSafeguardError,
+  assertSecureBootFlashAllowed,
+} from './flasher'
 
 function installMockSerial(portInfo: SerialPortInfo = { usbVendorId: 0x303a, usbProductId: 0x1001 }) {
   const forget = vi.fn()
@@ -213,5 +217,120 @@ describe('createEsptoolFlasher', () => {
 
     await expect(flasher.close()).resolves.toBeUndefined()
     expect(logs.some((l) => l.includes('releasing the port:'))).toBe(true)
+  })
+})
+
+function signedImage(payloadBytes = 4096): Uint8Array {
+  const buf = new Uint8Array(payloadBytes + 4096).fill(0xff)
+  buf[0] = 0xe9
+  buf[payloadBytes] = 0xe7
+  buf[payloadBytes + 1] = 0x02
+  return buf
+}
+
+describe('Secure Boot v2 eFuse safeguards', () => {
+  it('does not false-positive on ab-4m-v1 or ab-4m-arduino-v1', () => {
+    expect(() =>
+      assertSecureBootFlashAllowed({
+        build: {
+          target: 'esp32',
+          partition_layout: 'ab-4m-arduino-v1',
+          parts: [
+            { name: 'bootloader', offset: 0x1000 },
+            { name: 'partition-table', offset: 0x8000 },
+            { name: 'app', offset: 0x10000 },
+          ],
+        },
+        chip: { chipName: 'ESP32', description: 'ESP32-D0WD (revision v1.0)', chipRevision: 1 },
+      }),
+    ).not.toThrow()
+  })
+
+  it('blocks Secure Boot v2 writeFlash by default and enforces every opt-in condition', async () => {
+    installMockSerial()
+    const flasher = await createEsptoolFlasher({ baudRate: 921600, onLog: vi.fn() })
+    const loader = mockState.loaderInstances[0]!
+    const sb2Parts = [
+      { label: 'bootloader', address: 0x0, data: signedImage() },
+      { label: 'partition-table', address: 0x10000, data: new Uint8Array(3072) },
+      { label: 'app', address: 0x20000, data: signedImage() },
+    ]
+
+    await expect(
+      flasher.write(sb2Parts, { onProgress: vi.fn() }),
+    ).rejects.toThrow(EfuseSafeguardError)
+    expect(loader.writeFlash).not.toHaveBeenCalled()
+
+    await expect(
+      flasher.write(sb2Parts, {
+        onProgress: vi.fn(),
+        secureBoot: { allowSecureBootV2: true },
+      }),
+    ).rejects.toThrow(/newly flashed board/i)
+
+    await expect(
+      flasher.write(sb2Parts, {
+        onProgress: vi.fn(),
+        secureBoot: {
+          allowSecureBootV2: true,
+          confirmNewBoardEfuseBurn: true,
+          confirmSignedImages: true,
+          isExistingEnrollment: true,
+        },
+      }),
+    ).rejects.toThrow(/already-enrolled/i)
+
+    await expect(
+      flasher.write(sb2Parts, {
+        onProgress: vi.fn(),
+        secureBoot: {
+          allowSecureBootV2: true,
+          confirmNewBoardEfuseBurn: true,
+          confirmSignedImages: true,
+          chip: { chipName: 'ESP32', description: 'ESP32-D0WDQ6 (revision v1.0)' },
+        },
+      }),
+    ).rejects.toThrow(/ECO3/i)
+
+    await expect(
+      flasher.write(sb2Parts, {
+        onProgress: vi.fn(),
+        secureBoot: {
+          allowSecureBootV2: true,
+          confirmNewBoardEfuseBurn: true,
+          confirmSignedImages: true,
+          chip: { chipName: 'ESP32', description: 'ESP32-D0WDQ6 (rev v1.0)' },
+        },
+      }),
+    ).rejects.toThrow(/ECO3/i)
+
+    const unsignedBootParts = [
+      { label: 'bootloader', address: 0x0, data: new Uint8Array(4096) },
+      { label: 'partition-table', address: 0x10000, data: new Uint8Array(3072) },
+      { label: 'app', address: 0x20000, data: signedImage() },
+    ]
+    await expect(
+      flasher.write(unsignedBootParts, {
+        onProgress: vi.fn(),
+        secureBoot: {
+          allowSecureBootV2: true,
+          confirmNewBoardEfuseBurn: true,
+          confirmSignedImages: true,
+          signedBootloaderVerified: true,
+        },
+      }),
+    ).rejects.toThrow(/0xE7 0x02/)
+
+    await flasher.write(sb2Parts, {
+      onProgress: vi.fn(),
+      secureBoot: {
+        allowSecureBootV2: true,
+        confirmNewBoardEfuseBurn: true,
+        confirmSignedImages: true,
+        isExistingEnrollment: false,
+        chip: { chipName: 'ESP32', description: 'ESP32-D0WD-V3 (revision v3.1)' },
+      },
+    })
+    expect(loader.writeFlash).toHaveBeenCalledWith(expect.objectContaining({ eraseAll: false }))
   })
 })

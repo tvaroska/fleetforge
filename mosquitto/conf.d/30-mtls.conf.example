@@ -1,0 +1,14 @@
+# Example optional Mosquitto per-device mTLS listener drop-in (S-3).
+# Kept as `.example` so stock builds boot without mounted certificates (`include_dir`
+# reads only `*.conf`). Use `docker/docker-compose.tls.yml` with
+# `FF_MOSQUITTO_TLS_CONF=mosquitto-mtls.conf`, or copy to a runtime `conf.d/30-mtls.conf`.
+# Anonymous access stays disabled in 20-dynsec.conf (`allow_anonymous false`).
+listener 8883
+protocol mqtt
+cafile /mosquitto/certs/ca.pem
+certfile /mosquitto/certs/server.pem
+keyfile /mosquitto/certs/server.key
+tls_version tlsv1.2
+require_certificate true
+use_identity_as_username true
+crlfile /mosquitto/crl/crl.pem

@@ -58,10 +58,23 @@ from fleetforge.auth.hashing import averify_secret, dummy_verify
 from fleetforge.auth.ratelimit import FixedWindowLimiter
 from fleetforge.auth.tokens import ENROLLMENT_TOKEN_PREFIX, parse_token
 from fleetforge.broker import BrokerProvisioningError, generate_broker_password
+from fleetforge.config import Settings
 from fleetforge.db.models import Device, EnrollmentToken
+from fleetforge.device_certs import (
+    issue_device_certificate,
+    load_mtls_ca,
+    refresh_crl_best_effort,
+)
 from fleetforge.events import DeviceEvent, EventType, emit
 from fleetforge.presence import is_online
-from fleetforge.registry import IDENTITY_FIELDS, enroll_device
+from fleetforge.registry import IDENTITY_FIELDS, CrossProjectEnrollError, enroll_device
+from fleetforge.tls_ca import (
+    CaBundle,
+    CsrValidationError,
+    IssuedDeviceCert,
+    TlsConfigError,
+    validate_device_csr,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -96,9 +109,32 @@ MARK_PROVISIONED_SQL = text(
 )
 
 
+def _prepare_enroll_mtls(settings: Settings, csr_pem: str | None) -> CaBundle | None:
+    """Validate mTLS CA config and CSR *after* token auth and *before* burning the token."""
+    if csr_pem is None:
+        return None
+    try:
+        ca = load_mtls_ca(settings, require_key=True)
+    except TlsConfigError as exc:
+        logger.warning("enrollment CSR refused: mTLS CA unavailable (%s)", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="device mTLS is not configured on this server",
+        ) from None
+    try:
+        validate_device_csr(csr_pem)
+    except CsrValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"invalid csr_pem: {exc}",
+        ) from None
+    return ca
+
+
 @router.post(
     "/enroll",
     response_model=EnrollResponse,
+    response_model_exclude_none=True,
     status_code=status.HTTP_200_OK,
     summary="Exchange a single-use enrollment token for a broker credential",
 )
@@ -165,19 +201,19 @@ async def enroll(
         password = generate_broker_password()
         password_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
 
-        existing = await session.get(Device, device_id)
+        # Reject dead tokens and validate caller-supplied fields before inspecting cross-project
+        # device existence so dead tokens or malformed CSRs cannot act as a MAC existence oracle.
         if (
-            existing is not None
-            and existing.decommissioned_at is None
-            and existing.project_id != row.project_id
+            row.revoked_at is not None
+            or (row.used_at is not None and row.used_by_device_id != device_id)
+            or (row.used_at is None and row.expires_at is not None and row.expires_at <= now)
         ):
             logger.info(
-                "enrollment refused for %s: already enrolled in project %s (token project %s)",
+                "enrollment refused for %s: token %s is used, revoked or expired",
                 device_id,
-                existing.project_id,
-                row.project_id,
+                parts.token_id,
             )
-            raise CROSS_PROJECT_ENROLL
+            raise TOKEN_UNUSABLE
 
         if body.parent_device_id is not None:
             parent = await session.get(Device, body.parent_device_id)
@@ -195,6 +231,26 @@ async def enroll(
                 )
                 raise UNKNOWN_PARENT
 
+        ca_bundle = _prepare_enroll_mtls(settings, body.csr_pem)
+
+        existing = await session.get(Device, device_id)
+        had_existing = existing is not None
+        if (
+            existing is not None
+            and existing.decommissioned_at is None
+            and existing.project_id != row.project_id
+        ):
+            logger.info(
+                "enrollment refused for %s: already enrolled in project %s (token project %s)",
+                device_id,
+                existing.project_id,
+                row.project_id,
+            )
+            raise CROSS_PROJECT_ENROLL
+
+        issued_cert: IssuedDeviceCert | None = None
+        revoked_certs = 0
+
         try:
             device = await enroll_device(
                 session,
@@ -206,6 +262,9 @@ async def enroll(
                 project_id=row.project_id,
                 mqtt_password_hash=password_hash,
             )
+        except CrossProjectEnrollError:
+            await session.rollback()
+            raise CROSS_PROJECT_ENROLL from None
         except IntegrityError as exc:
             await session.rollback()
             orig_text = str(getattr(exc, "orig", exc)).lower()
@@ -264,6 +323,34 @@ async def enroll(
                 parts.token_id,
             )
 
+        if ca_bundle is not None and body.csr_pem is not None:
+            try:
+                _, issued_cert, revoked_certs = await issue_device_certificate(
+                    session,
+                    ca=ca_bundle,
+                    device_id=device_id,
+                    project_id=device.project_id,
+                    csr_pem=body.csr_pem,
+                    ttl_days=settings.mtls_cert_ttl_days,
+                    issued_by=f"enroll:{parts.token_id}",
+                    now=now,
+                    revoke_previous=True,
+                    revoke_reason="re_enrolled",
+                )
+            except CsrValidationError as exc:
+                await session.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"invalid csr_pem: {exc}",
+                ) from None
+            except TlsConfigError as exc:
+                await session.rollback()
+                logger.warning("enrollment CSR signing failed for %s: %s", device_id, exc)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="device mTLS is not configured on this server",
+                ) from None
+
         await emit(
             session,
             DeviceEvent(
@@ -279,6 +366,8 @@ async def enroll(
             ),
         )
         await session.commit()
+        if had_existing or revoked_certs > 0:
+            await refresh_crl_best_effort(session, settings=settings, now=now)
 
     limiter.release(key, reservation)
 
@@ -309,7 +398,15 @@ async def enroll(
         provisioned,
     )
     # `mqtt_username` is the device_id, unnormalised: the `%u` pattern ACLs bind to it.
-    return EnrollResponse(device_id=device_id, mqtt_username=device_id, mqtt_password=password)
+    return EnrollResponse(
+        device_id=device_id,
+        mqtt_username=device_id,
+        mqtt_password=password,
+        client_cert_pem=issued_cert.cert_pem if issued_cert is not None else None,
+        ca_cert_pem=issued_cert.ca_cert_pem if issued_cert is not None else None,
+        cert_serial=issued_cert.serial_hex if issued_cert is not None else None,
+        cert_expires_at=issued_cert.not_after if issued_cert is not None else None,
+    )
 
 
 async def _mark_provisioned(sessionmaker: async_sessionmaker[AsyncSession], device_id: str) -> None:

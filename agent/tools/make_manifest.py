@@ -155,6 +155,8 @@ def build_identity(manifest: dict[str, Any]) -> str:
         raise BuildError(f"cannot compute build_digest: manifest is missing {missing}")
     document: dict[str, Any] = {"v": BUILD_IDENTITY_VERSION}
     document.update({field: manifest[field] for field in BUILD_IDENTITY_FIELDS})
+    if manifest.get("secure_boot_v2") is True:
+        document["secure_boot_v2"] = True
     document["parts"] = [
         {field: part[field] for field in BUILD_IDENTITY_PART_FIELDS}
         for part in sorted(manifest["parts"], key=lambda part: str(part["name"]))
@@ -290,13 +292,56 @@ def partition_layout_id(csv_path: Path) -> str:
     return match.group(1)
 
 
+def _read_sb2_bootloader_spec(build_dir: Path) -> dict[str, str]:
+    """Read `(offset, file)` from `flash_bootloader_args` for Secure Boot v2 builds.
+
+    ESP-IDF (`components/bootloader/CMakeLists.txt`) omits `bootloader` from the default
+    `flash` target and `flasher_args.json` when `CONFIG_SECURE_BOOT=y` (unless
+    `CONFIG_SECURE_BOOT_FLASH_BOOTLOADER_DEFAULT=y`), while still writing the
+    authoritative offset and binary path into `flash_bootloader_args`.
+    """
+    args_path = build_dir / "flash_bootloader_args"
+    if not args_path.is_file():
+        raise BuildError(
+            "flasher_args.json omits 'bootloader' and flash_bootloader_args is missing"
+        )
+    entries: list[tuple[str, str]] = []
+    for raw in args_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("-"):
+            continue
+        tokens = line.split()
+        if len(tokens) == 2 and re.fullmatch(r"0x[0-9a-fA-F]+", tokens[0]):
+            entries.append((tokens[0], tokens[1]))
+    if len(entries) != 1:
+        raise BuildError(
+            f"{args_path} must contain exactly one '<0xoffset> <file>' line, found {len(entries)}"
+        )
+    offset_str, rel_file = entries[0]
+    root = build_dir.resolve()
+    resolved = (build_dir / rel_file).resolve()
+    if not resolved.is_relative_to(root):
+        raise BuildError(f"{args_path} bootloader path escapes build directory: {rel_file!r}")
+    return {"offset": offset_str, "file": rel_file}
+
+
 def collect_parts(
-    build_dir: Path, flasher_args: dict[str, Any], out_dir: Path
+    build_dir: Path,
+    flasher_args: dict[str, Any],
+    out_dir: Path,
+    *,
+    secure_boot_v2: bool = False,
 ) -> list[dict[str, Any]]:
     """Copy each flashable file to `out_dir` under its logical name, with its offset."""
     parts: list[dict[str, Any]] = []
     for key, filename in PARTS:
         spec = flasher_args.get(key)
+        if (
+            (not isinstance(spec, dict) or "offset" not in spec or "file" not in spec)
+            and secure_boot_v2
+            and key == "bootloader"
+        ):
+            spec = _read_sb2_bootloader_spec(build_dir)
         if not isinstance(spec, dict) or "offset" not in spec or "file" not in spec:
             raise BuildError(
                 f"flasher_args.json has no usable '{key}' entry; the IDF pin changed its shape"
@@ -331,7 +376,8 @@ def build_manifest(args: argparse.Namespace) -> dict[str, Any]:
     if target not in CHIP_FAMILY:
         raise BuildError(f"unknown or missing IDF target {target!r} in project_description.json")
 
-    parts = collect_parts(build_dir, flasher_args, out_dir)
+    secure_boot_v2 = bool(getattr(args, "secure_boot_v2", False))
+    parts = collect_parts(build_dir, flasher_args, out_dir, secure_boot_v2=secure_boot_v2)
 
     # The resolved config is NOT in the build directory: `idf.py` writes it next to the
     # project (`build/config/` holds only the generated .h/.cmake/.json views of it).
@@ -362,6 +408,32 @@ def build_manifest(args: argparse.Namespace) -> dict[str, Any]:
     flash_settings = flasher_args.get("flash_settings")
     flash_size = str(flash_settings.get("flash_size")) if isinstance(flash_settings, dict) else ""
 
+    csv_layout = partition_layout_id(args.partitions)
+    requested_layout = getattr(args, "partition_layout", None)
+    partition_layout = requested_layout or ("ab-4m-sb2-v1" if secure_boot_v2 else csv_layout)
+    if requested_layout is not None and requested_layout != csv_layout:
+        raise BuildError(
+            f"--partition-layout {requested_layout!r} does not match {args.partitions} ({csv_layout!r})"
+        )
+    if secure_boot_v2 and partition_layout == "ab-4m-v1":
+        raise BuildError("Secure Boot v2 builds cannot masquerade as ab-4m-v1")
+    if secure_boot_v2:
+        signed_app_size = ((int(app_part["size"]) + 4095) // 4096) * 4096 + 4096
+        if signed_app_size > slot_size:
+            raise BuildError(
+                f"app.bin ({app_part['size']} B, {signed_app_size} B after SBv2 signing) "
+                f"exceeds OTA slot size {slot_size}"
+            )
+        bl_part = next((part for part in parts if part["name"] == "bootloader"), None)
+        if bl_part is not None:
+            signed_bl_end = (
+                int(bl_part["offset"]) + ((int(bl_part["size"]) + 4095) // 4096) * 4096 + 4096
+            )
+            if signed_bl_end > 0x10000:
+                raise BuildError(
+                    f"bootloader.bin signed end 0x{signed_bl_end:x} overlaps partition table at 0x10000"
+                )
+
     manifest: dict[str, Any] = {
         "schema": MANIFEST_SCHEMA,
         "target": target,
@@ -375,13 +447,15 @@ def build_manifest(args: argparse.Namespace) -> dict[str, Any]:
         .replace(microsecond=0)
         .isoformat()
         .replace("+00:00", "Z"),
-        "partition_layout": partition_layout_id(args.partitions),
+        "partition_layout": partition_layout,
         "ota_slot_size": slot_size,
         "config_sha256": config_sha256,
         "config_partition": config_partition(rows),
         "flash_size": flash_size,
         "parts": parts,
     }
+    if secure_boot_v2:
+        manifest["secure_boot_v2"] = True
     # Last, because it is a digest *of* everything above it.
     manifest["build_digest"] = build_identity(manifest)
     return manifest
@@ -392,6 +466,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--build-dir", type=Path, default=Path("build"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--partitions", type=Path, default=Path("partitions.csv"))
+    parser.add_argument("--partition-layout", default=None)
+    parser.add_argument("--secure-boot-v2", action="store_true")
     parser.add_argument("--source-commit", default="unknown")
     parser.add_argument("--idf-image", default="unknown")
     args = parser.parse_args(argv)

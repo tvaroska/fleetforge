@@ -1,0 +1,65 @@
+# Optional local-CA TLS (S-4) and per-device mTLS (S-3) overlay for docker-compose.yml.
+#
+# Generate certs first:
+#   uv run python -m fleetforge.cli tls init --out-dir ./secrets/tls --ip <LAN_IP>
+#
+# Server-only local-CA TLS:
+#   docker compose -f docker-compose.yml -f docker/docker-compose.tls.yml up -d
+#
+# Per-device mTLS (also create ./secrets/tls/mtls-proxy-token.conf and set MTLS_* in .env):
+#   FF_NGINX_TLS_CONF=nginx-mtls.conf FF_MOSQUITTO_TLS_CONF=mosquitto-mtls.conf \
+#     FF_MTLS_PROXY_TOKEN_CONF=./secrets/tls/mtls-proxy-token.conf \
+#     docker compose -f docker-compose.yml -f docker/docker-compose.tls.yml up -d
+#
+# Least-privilege mounts: `ca.key` is never mounted into any container (pass it to `api`
+# via MTLS_CA_KEY_PEM), and only the dedicated `crl/` subdirectory is writable by `api`
+# (`appuser`). `frontend` runs as `nginx` (UID 101) and `mosquitto` drops to UID 1883;
+# ensure `server.key` (and `mtls-proxy-token.conf` for mTLS) is readable by those UIDs.
+# For strict mTLS in production, also firewall or stop Traefik's plaintext MQTT/HTTP
+# ports (FF_MQTT_PORT / FF_HTTP_PORT) so clients cannot bypass :8884 / :8443.
+
+services:
+  mosquitto:
+    # Stage conf.d into /tmp so we never create a mountpoint inside the read-only
+    # ./mosquitto/conf.d repository directory.
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        set -eu &&
+        mkdir -p /tmp/mosq-conf.d &&
+        cp /mosquitto/config/conf.d/*.conf /mosquitto/tls/30-tls.conf /tmp/mosq-conf.d/ &&
+        sed 's|include_dir /mosquitto/config/conf.d|include_dir /tmp/mosq-conf.d|'
+        /mosquitto/config/mosquitto.conf > /tmp/mosquitto.conf &&
+        exec /docker-entrypoint.sh /usr/sbin/mosquitto -c /tmp/mosquitto.conf
+    ports:
+      - "${FF_MQTTS_PORT:-8884}:8883"
+    volumes:
+      - ${FF_TLS_DIR:-./secrets/tls}/ca.pem:/mosquitto/certs/ca.pem:ro
+      - ${FF_TLS_DIR:-./secrets/tls}/server.pem:/mosquitto/certs/server.pem:ro
+      - ${FF_TLS_DIR:-./secrets/tls}/server.key:/mosquitto/certs/server.key:ro
+      - ${FF_TLS_DIR:-./secrets/tls}/crl:/mosquitto/crl:ro
+      - ./docker/tls/${FF_MOSQUITTO_TLS_CONF:-mosquitto-tls.conf}:/mosquitto/tls/30-tls.conf:ro
+
+  api:
+    environment:
+      MTLS_ENABLED: ${MTLS_ENABLED:-false}
+      MTLS_CA_CERT_PEM: ${MTLS_CA_CERT_PEM:-}
+      MTLS_CA_KEY_PEM: ${MTLS_CA_KEY_PEM:-}
+      MTLS_CERT_TTL_DAYS: ${MTLS_CERT_TTL_DAYS:-90}
+      MTLS_CRL_TTL_HOURS: ${MTLS_CRL_TTL_HOURS:-24}
+      MTLS_CRL_PATH: ${MTLS_CRL_PATH:-/etc/fleetforge/crl/crl.pem}
+      MTLS_ARTIFACT_MODE: ${MTLS_ARTIFACT_MODE:-off}
+      MTLS_PROXY_SECRET: ${MTLS_PROXY_SECRET:-}
+    volumes:
+      - ${FF_TLS_DIR:-./secrets/tls}/crl:/etc/fleetforge/crl
+
+  frontend:
+    ports:
+      - "${FF_HTTPS_PORT:-8443}:8443"
+    volumes:
+      - ${FF_TLS_DIR:-./secrets/tls}/ca.pem:/etc/nginx/certs/ca.pem:ro
+      - ${FF_TLS_DIR:-./secrets/tls}/fullchain.pem:/etc/nginx/certs/fullchain.pem:ro
+      - ${FF_TLS_DIR:-./secrets/tls}/server.key:/etc/nginx/certs/server.key:ro
+      - ${FF_MTLS_PROXY_TOKEN_CONF:-./docker/tls/mtls-proxy-token.empty.conf}:/etc/nginx/certs/mtls-proxy-token.conf:ro
+      - ./docker/tls/${FF_NGINX_TLS_CONF:-nginx-tls.conf}:/etc/nginx/fleetforge.d/10-tls.conf:ro

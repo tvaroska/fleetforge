@@ -1182,3 +1182,674 @@ def test_the_per_device_bounds_are_the_prds_or_the_pending_patches() -> None:
                 line for line in proposed if line.startswith(f"| {label}") and "newest" in line
             )
         assert _bound(row) == constant, label
+
+
+# ---------------------------------------------------------------------------
+# P-1: Prometheus /metrics exposition, ingestor HTTP server, and Grafana bundle
+# ---------------------------------------------------------------------------
+
+
+def _metric_base_name(raw_name: str) -> str:
+    for suffix in ("_bucket", "_sum", "_count"):
+        if raw_name.endswith(suffix):
+            return raw_name[: -len(suffix)]
+    return raw_name
+
+
+@pytest.mark.unit
+def test_prometheus_label_escaping_value_formatting_and_bearer_auth() -> None:
+    from fleetforge.metrics import (
+        TELEMETRY_KEY_RE,
+        escape_label_value,
+        format_sample_value,
+        verify_bearer_token,
+    )
+
+    escaped = escape_label_value('a"b\\c\nd\re\x00f')
+    assert escaped == 'a\\"b\\\\c\\ndef'
+    assert "\r" not in escaped
+    assert "\x00" not in escaped
+    assert "\n" not in escaped
+
+    assert format_sample_value(0) == "0"
+    assert format_sample_value(-0.0) == "0.0"
+    assert format_sample_value(3.71) == "3.71"
+    assert format_sample_value(True) is None
+    assert format_sample_value(False) is None
+    assert format_sample_value(float("nan")) is None
+    assert format_sample_value(float("inf")) is None
+    assert format_sample_value(float("-inf")) is None
+
+    assert TELEMETRY_KEY_RE.fullmatch("a") is not None
+    assert TELEMETRY_KEY_RE.fullmatch("a" + "b" * 30) is not None
+    assert TELEMETRY_KEY_RE.fullmatch("a" + "b" * 31) is None
+    for bad_key in ("", "Temp", "cpu-temp", "1temp", "a b", "a.b"):
+        assert TELEMETRY_KEY_RE.fullmatch(bad_key) is None
+
+    assert verify_bearer_token("Bearer secret-token", "secret-token") is True
+    assert verify_bearer_token("bearer secret-token", "secret-token") is True
+    assert verify_bearer_token("Bearer secret-token", " secret-token ") is True
+    assert verify_bearer_token("Basic secret-token", "secret-token") is False
+    assert verify_bearer_token("Bearer wrong", "secret-token") is False
+    assert verify_bearer_token("Bearer ", "secret-token") is False
+    assert verify_bearer_token(None, "secret-token") is False
+    assert verify_bearer_token("Bearer secret-token", None) is False
+    assert verify_bearer_token("Bearer   ", "   ") is False
+
+
+@pytest.mark.unit
+def test_ingestor_metrics_exposition_buckets_and_cardinality_cap() -> None:
+    from fleetforge.metrics import BROKER_LAG_BUCKETS, IngestorMetrics
+
+    reg = IngestorMetrics(max_telemetry_series=2)
+    reg.touch_message(dt.datetime(2026, 9, 8, 12, 0, 0, tzinfo=dt.UTC))
+    reg.record_ingest("hb", "ok")
+    reg.record_ingest("telemetry", "rate_limited")
+    reg.record_ingest("weird/channel", "mystery")
+    reg.observe_broker_lag("telemetry", -5.0)
+    reg.observe_broker_lag("telemetry", 0.3)
+    reg.observe_broker_lag("telemetry", float("nan"))
+    reg.record_deploy_outcome('proj-"a"\\1\n\r\x00', "confirmed")
+    reg.record_deploy_outcome("alpha", "rolled_back")
+    reg.record_deploy_outcome("alpha", "failed")
+
+    assert reg.record_telemetry_sample(
+        project="alpha", device_id=DEVICE_ID, metric="a" + "b" * 30, value=1.5
+    )
+    assert reg.record_telemetry_sample(
+        project="alpha", device_id=DEVICE_ID, metric="battery_v", value=3.7
+    )
+    assert reg.record_telemetry_sample(
+        project="alpha", device_id=DEVICE_ID, metric="battery_v", value=3.8
+    )
+    assert not reg.record_telemetry_sample(
+        project="alpha", device_id=DEVICE_ID, metric="overflow_metric", value=9.9
+    )
+    assert not reg.record_telemetry_sample(
+        project="alpha", device_id=DEVICE_ID, metric="a" + "b" * 31, value=1.0
+    )
+    assert not reg.record_telemetry_sample(
+        project="alpha", device_id="NOT_HEX", metric="temp_c", value=20.0
+    )
+    assert not reg.record_telemetry_sample(
+        project="alpha", device_id=DEVICE_ID, metric="temp_c", value=float("nan")
+    )
+    assert not reg.record_telemetry_sample(
+        project="alpha", device_id=DEVICE_ID, metric="temp_c", value=True
+    )
+
+    body = reg.render()
+    assert body.endswith("\n")
+    assert "# HELP fleetforge_ingest_messages_total " in body
+    assert "# TYPE fleetforge_ingest_messages_total counter" in body
+    assert 'fleetforge_ingest_messages_total{channel="hb",outcome="ok"} 1' in body
+    assert 'fleetforge_ingest_messages_total{channel="telemetry",outcome="rate_limited"} 1' in body
+    assert 'fleetforge_ingest_messages_total{channel="unknown",outcome="error"} 1' in body
+    assert "# TYPE fleetforge_broker_lag_seconds histogram" in body
+    assert 'fleetforge_broker_lag_seconds_bucket{le="0.05"} 1' in body
+    assert 'fleetforge_broker_lag_seconds_bucket{le="0.25"} 1' in body
+    assert 'fleetforge_broker_lag_seconds_bucket{le="0.5"} 2' in body
+    assert f'fleetforge_broker_lag_seconds_bucket{{le="{BROKER_LAG_BUCKETS[-1]}"}} 2' in body
+    assert 'fleetforge_broker_lag_seconds_bucket{le="+Inf"} 2' in body
+    assert "fleetforge_broker_lag_seconds_sum 0.3" in body
+    assert "fleetforge_broker_lag_seconds_count 2" in body
+    assert 'fleetforge_broker_lag_last_seconds{channel="telemetry"} 0.3' in body
+    assert 'fleetforge_deploy_confirms_total{project="proj-\\"a\\"\\\\1\\n"} 1' in body
+    assert 'fleetforge_deploy_rollbacks_total{project="alpha"} 1' in body
+    assert 'fleetforge_deploy_outcomes_total{project="alpha",outcome="failed"} 1' in body
+    assert (
+        f'fleetforge_device_telemetry{{project="alpha",device_id="{DEVICE_ID}",metric="battery_v"}} 3.8'
+        in body
+    )
+    assert "overflow_metric" not in body
+    assert "fleetforge_telemetry_series_dropped_total 1" in body
+    assert "fleetforge_telemetry_rejected_total 4" in body
+
+
+@pytest.mark.unit
+def test_render_api_metrics_snapshot_and_empty_fleet() -> None:
+    from fleetforge.metrics import (
+        WAVE_LATENCY_BUCKETS,
+        ApiMetricsSnapshot,
+        WaveLatencySummary,
+        render_api_metrics_snapshot,
+    )
+
+    empty_text = render_api_metrics_snapshot(ApiMetricsSnapshot.empty())
+    assert empty_text.endswith("\n")
+    assert "# TYPE fleetforge_devices_total gauge" in empty_text
+    assert "# TYPE fleetforge_wave_latency_seconds histogram" in empty_text
+    assert "fleetforge_telemetry_series_dropped_total 0" in empty_text
+
+    snap = ApiMetricsSnapshot(
+        device_counts={("alpha", "online"): 2, ("alpha", "safe_mode"): 1},
+        deploy_outcomes={("alpha", "confirmed"): 4, ("alpha", "rolled_back"): 1},
+        wave_latencies={
+            "alpha": WaveLatencySummary(
+                cumulative_buckets=(1, 2, 3, 3, 4, 4, 4, 5),
+                total_count=5,
+                total_sum=210.5,
+            )
+        },
+        open_rollouts={"alpha": 1},
+        last_heartbeat_ages={"alpha": 12.5},
+        telemetry_samples={
+            ("alpha", DEVICE_ID, "temp_c"): 24.25,
+            ("alpha", DEVICE_ID, "BadKey"): 1.0,
+            ("alpha", DEVICE_ID, "nan_metric"): float("nan"),
+        },
+        telemetry_series_dropped=2,
+        telemetry_rejected=1,
+    )
+    rendered = render_api_metrics_snapshot(snap)
+    assert 'fleetforge_devices_total{project="alpha",state="online"} 2' in rendered
+    assert 'fleetforge_devices_total{project="alpha",state="safe_mode"} 1' in rendered
+    assert 'fleetforge_deploy_confirms_total{project="alpha"} 4' in rendered
+    assert 'fleetforge_deploy_rollbacks_total{project="alpha"} 1' in rendered
+    assert (
+        f'fleetforge_wave_latency_seconds_bucket{{project="alpha",le="{WAVE_LATENCY_BUCKETS[0]}"}} 1'
+        in rendered
+    )
+    assert 'fleetforge_wave_latency_seconds_bucket{project="alpha",le="+Inf"} 5' in rendered
+    assert 'fleetforge_wave_latency_seconds_sum{project="alpha"} 210.5' in rendered
+    assert 'fleetforge_wave_latency_seconds_count{project="alpha"} 5' in rendered
+    assert 'fleetforge_open_rollouts{project="alpha"} 1' in rendered
+    assert 'fleetforge_last_heartbeat_age_seconds{project="alpha"} 12.5' in rendered
+    assert (
+        f'fleetforge_device_telemetry{{project="alpha",device_id="{DEVICE_ID}",metric="temp_c"}} 24.25'
+        in rendered
+    )
+    assert "BadKey" not in rendered
+    assert "nan_metric" not in rendered
+
+
+@pytest.mark.unit
+async def test_ingestor_metrics_http_server_auth_and_protocol() -> None:
+    from fleetforge.ingestor.metrics_server import start_metrics_server
+    from fleetforge.metrics import PROMETHEUS_CONTENT_TYPE, IngestorMetrics
+
+    async def raw_http(port: int, payload: bytes) -> tuple[int, dict[str, str], str]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(payload)
+            await writer.drain()
+            raw = await reader.read()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        lines = head.decode("ascii").split("\r\n")
+        status_code = int(lines[0].split(" ", 2)[1])
+        hdrs = {k.lower(): v.strip() for k, _, v in (ln.partition(":") for ln in lines[1:])}
+        return status_code, hdrs, body.decode("utf-8")
+
+    reg = IngestorMetrics()
+    reg.record_ingest("hb", "ok")
+
+    # Unset bearer token fails closed with 503.
+    srv_closed = await start_metrics_server("127.0.0.1", 0, registry=reg, bearer_token=None)
+    port_closed = srv_closed.sockets[0].getsockname()[1]
+    try:
+        code, _, _ = await raw_http(
+            port_closed, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        assert code == 503
+    finally:
+        srv_closed.close()
+        await srv_closed.wait_closed()
+
+    srv = await start_metrics_server("127.0.0.1", 0, registry=reg, bearer_token="scrape-secret")
+    port = srv.sockets[0].getsockname()[1]
+    try:
+        code_missing, hdrs_missing, _ = await raw_http(
+            port, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        assert code_missing == 401
+        assert hdrs_missing.get("www-authenticate") == "Bearer"
+
+        code_wrong, _, _ = await raw_http(
+            port,
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer nope\r\n\r\n",
+        )
+        assert code_wrong == 401
+
+        code_404, _, _ = await raw_http(
+            port,
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer scrape-secret\r\n\r\n",
+        )
+        assert code_404 == 404
+
+        code_405, _, _ = await raw_http(
+            port,
+            b"POST /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer scrape-secret\r\n\r\n",
+        )
+        assert code_405 == 405
+
+        oversized = (
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Pad: " + (b"a" * 9000) + b"\r\n\r\n"
+        )
+        code_431, _, _ = await raw_http(port, oversized)
+        assert code_431 == 431
+
+        code_ok, hdrs_ok, body_ok = await raw_http(
+            port,
+            b"GET /metrics?format=prom HTTP/1.1\r\nHost: localhost\r\n"
+            b"Authorization: Bearer scrape-secret\r\n\r\n",
+        )
+        assert code_ok == 200
+        assert hdrs_ok.get("content-type") == PROMETHEUS_CONTENT_TYPE
+        assert hdrs_ok.get("cache-control") == "no-store"
+        assert 'fleetforge_ingest_messages_total{channel="hb",outcome="ok"} 1' in body_ok
+    finally:
+        srv.close()
+        await srv.wait_closed()
+
+
+@pytest.mark.unit
+async def test_ingestor_handle_message_updates_metrics_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from fleetforge.ingest.rate_budget import DeviceIngestRateLimiter
+    from fleetforge.metrics import IngestorMetrics
+
+    class _FakeSession:
+        async def __aenter__(self) -> AsyncMock:
+            mock = AsyncMock()
+            mock.scalar = AsyncMock(return_value="alpha")
+            return mock
+
+        async def __aexit__(self, *_exc: object) -> bool:
+            return False
+
+    reg = IngestorMetrics()
+    limiter = DeviceIngestRateLimiter(rate_per_min=60, burst=1)
+
+    async def fake_handle_up(
+        _session: object,
+        *,
+        topic: str,
+        payload: bytes,
+        retained: bool,
+        received_at: dt.datetime,
+        tolerance: float,
+        settings: object = None,
+        rate_limiter: DeviceIngestRateLimiter | None = None,
+    ) -> DeviceEvent | None:
+        _ = (payload, retained, tolerance, settings)
+        channel = topic.rsplit("/", 1)[-1]
+        if rate_limiter is not None and not rate_limiter.allow(DEVICE_ID, channel):
+            return None
+        alpha_pid = __import__("uuid").UUID("00000000-0000-4000-8000-0000000000a1")
+        if topic.endswith("/up/status"):
+            return DeviceEvent(
+                type=EventType.DEVICE_DEPLOY,
+                device_id=DEVICE_ID,
+                project_id=alpha_pid,
+                at=received_at,
+                online=True,
+                state="confirmed",
+                is_terminal=True,
+            )
+        return DeviceEvent(
+            type=EventType.DEVICE_SEEN,
+            device_id=DEVICE_ID,
+            project_id=alpha_pid,
+            at=received_at,
+            online=True,
+        )
+
+    monkeypatch.setattr(ingestor_main, "handle_up_message", fake_handle_up)
+
+    tel_msg = SimpleNamespace(
+        topic=SimpleNamespace(value=f"ff/v1/d/{DEVICE_ID}/up/telemetry"),
+        payload=json.dumps(
+            {
+                "samples": [
+                    {"name": "battery_v", "value": 3.7, "age_ms": 250},
+                    {"name": "BadMetric", "value": 1.0},
+                ]
+            }
+        ).encode(),
+        qos=1,
+        retain=False,
+    )
+    await ingestor_main.handle_message(
+        tel_msg,  # type: ignore[arg-type]
+        _FakeSession,  # type: ignore[arg-type]
+        2.5,
+        rate_limiter=limiter,
+        metrics=reg,
+    )
+    # Second telemetry message exceeds burst=1 -> rate_limited.
+    await ingestor_main.handle_message(
+        tel_msg,  # type: ignore[arg-type]
+        _FakeSession,  # type: ignore[arg-type]
+        2.5,
+        rate_limiter=limiter,
+        metrics=reg,
+    )
+
+    status_msg = SimpleNamespace(
+        topic=SimpleNamespace(value=f"ff/v1/d/{DEVICE_ID}/up/status"),
+        payload=json.dumps({"cmd_id": "cmd-1", "state": "confirmed", "event_ts": 10**400}).encode(),
+        qos=1,
+        retain=False,
+    )
+    await ingestor_main.handle_message(
+        status_msg,  # type: ignore[arg-type]
+        _FakeSession,  # type: ignore[arg-type]
+        2.5,
+        rate_limiter=limiter,
+        metrics=reg,
+    )
+
+    rendered = reg.render()
+    assert 'fleetforge_ingest_messages_total{channel="telemetry",outcome="ok"} 1' in rendered
+    assert (
+        'fleetforge_ingest_messages_total{channel="telemetry",outcome="rate_limited"} 1' in rendered
+    )
+    assert 'fleetforge_ingest_messages_total{channel="status",outcome="ok"} 1' in rendered
+    assert 'fleetforge_ingest_messages_total{channel="status",outcome="error"}' not in rendered
+    assert 'fleetforge_deploy_confirms_total{project="alpha"} 1' in rendered
+    assert (
+        f'fleetforge_device_telemetry{{project="alpha",device_id="{DEVICE_ID}",metric="battery_v"}} 3.7'
+        in rendered
+    )
+    assert "fleetforge_telemetry_rejected_total 1" in rendered
+    assert 'fleetforge_broker_lag_last_seconds{channel="telemetry"} 0.25' in rendered
+
+
+@pytest.mark.unit
+async def test_metrics_router_auth_and_openapi_versioning_unit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+
+    from fleetforge.api.deps import AuthContext, get_sessionmaker, get_settings
+    from fleetforge.api.routers import metrics as metrics_router
+    from fleetforge.metrics import PROMETHEUS_CONTENT_TYPE
+    from tests.conftest import client_for, settings_for_tests
+
+    class _DummySession:
+        async def __aenter__(self) -> "_DummySession":
+            return self
+
+        async def __aexit__(self, *_exc: object) -> bool:
+            return False
+
+    async def fake_collect(*_args: object, **_kwargs: object) -> str:
+        return "# TYPE fleetforge_devices_total gauge\n"
+
+    monkeypatch.setattr(metrics_router, "collect_api_metrics", fake_collect)
+
+    app = FastAPI(openapi_url="/v1/openapi.json")
+    app.include_router(metrics_router.router)
+    app.state.token_cache = object()
+    app.dependency_overrides[get_sessionmaker] = lambda: _DummySession
+    app.dependency_overrides[get_settings] = lambda: settings_for_tests(
+        metrics_bearer_token="prom-scrape-secret"
+    )
+
+    async with client_for(app) as client:
+        openapi_resp = await client.get("/v1/openapi.json")
+        assert openapi_resp.status_code == 200
+        paths = list(openapi_resp.json()["paths"].keys())
+        assert "/v1/metrics" in paths
+        assert "/metrics" not in paths
+
+        # Dedicated scrape token works on both /v1/metrics and /metrics.
+        for path in ("/v1/metrics", "/metrics"):
+            resp = await client.get(path, headers={"Authorization": "Bearer prom-scrape-secret"})
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].startswith(PROMETHEUS_CONTENT_TYPE)
+            assert resp.headers["cache-control"] == "no-store"
+
+        # Wrong/missing credentials fall through to require_admin -> 401.
+        unauth = await client.get("/v1/metrics")
+        assert unauth.status_code == 401
+
+        # ui:write-only token gets 403.
+        async def fake_require_admin(**_kwargs: object) -> AuthContext:
+            return AuthContext(
+                token_id=metrics_router.__dict__.get("_dummy_id")
+                or __import__("uuid").UUID("00000000-0000-4000-8000-000000000099"),
+                subject="ui-bot",
+                scopes=("ui:write",),
+                expires_at=None,
+            )
+
+        monkeypatch.setattr(metrics_router, "require_admin", fake_require_admin)
+        forbidden = await client.get("/v1/metrics", headers={"Authorization": "Bearer ffa_dummy"})
+        assert forbidden.status_code == 403
+
+
+@pytest.mark.unit
+def test_observability_bundle_grafana_and_prometheus_match_metrics_core() -> None:
+    from fleetforge.metrics import ALL_METRIC_NAMES
+
+    obs_dir = REPO_ROOT / "docker" / "observability"
+    dashboard_path = obs_dir / "grafana-dashboard-fleetforge.json"
+    prom_path = obs_dir / "prometheus.yml"
+    readme_path = obs_dir / "README.md"
+
+    assert dashboard_path.is_file()
+    assert prom_path.is_file()
+    assert readme_path.is_file()
+
+    dashboard = json.loads(dashboard_path.read_text(encoding="utf-8"))
+    assert dashboard["schemaVersion"] == 39
+    assert dashboard["uid"] == "fleetforge-ota"
+    assert dashboard["title"] == "Fleetforge OTA & Fleet Health"
+    var_names = {v["name"] for v in dashboard["templating"]["list"]}
+    assert "project" in var_names
+
+    referenced_metrics: set[str] = set()
+    for panel in dashboard["panels"]:
+        for target in panel.get("targets", []):
+            expr = target.get("expr", "")
+            for match in re.findall(r"\bfleetforge_[a-z0-9_]+\b", expr):
+                referenced_metrics.add(_metric_base_name(match))
+
+    assert {
+        "fleetforge_devices_total",
+        "fleetforge_deploy_confirms_total",
+        "fleetforge_deploy_rollbacks_total",
+        "fleetforge_deploy_outcomes_total",
+        "fleetforge_wave_latency_seconds",
+        "fleetforge_broker_lag_seconds",
+        "fleetforge_ingest_messages_total",
+        "fleetforge_open_rollouts",
+        "fleetforge_device_telemetry",
+    }.issubset(referenced_metrics)
+    unknown = referenced_metrics - ALL_METRIC_NAMES
+    assert not unknown, f"Grafana dashboard references unknown metrics: {sorted(unknown)}"
+
+    panels_by_id = {p["id"]: p for p in dashboard["panels"]}
+    for pid in (2, 4):
+        for target in panels_by_id[pid]["targets"]:
+            assert 'job="fleetforge-api"' in target["expr"]
+    assert "clamp_min" not in panels_by_id[2]["targets"][0]["expr"]
+    assert 'job="fleetforge-api"' in panels_by_id[8]["targets"][0]["expr"]
+    assert all(
+        "last_message_timestamp_seconds" not in t["expr"] for t in panels_by_id[7]["targets"]
+    )
+    assert any(
+        "last_message_timestamp_seconds" in t["expr"] and "> 0" in t["expr"]
+        for t in panels_by_id[6]["targets"]
+    )
+
+    prom_text = prom_path.read_text(encoding="utf-8")
+    assert "api:8000" in prom_text
+    assert "ingestor:9108" in prom_text
+    assert "metrics_path: /metrics" in prom_text
+    assert "credentials_file: /etc/prometheus/secrets/metrics_token" in prom_text
+    assert "METRICS_BEARER_TOKEN" not in prom_text
+
+
+@pytest.mark.integration
+async def test_api_metrics_endpoints_auth_project_isolation_and_content(
+    engine: AsyncEngine,
+    clean_tables: None,
+) -> None:
+    import uuid as uuid_mod
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from fleetforge.api.deps import get_sessionmaker, get_settings
+    from fleetforge.api.main import create_app
+    from fleetforge.auth.tokens import ADMIN_TOKEN_PREFIX, issue_token
+    from fleetforge.db.models import (
+        AdminToken,
+        DeviceMetric,
+        Project,
+        ProjectMember,
+        ProjectRole,
+        ProjectRollout,
+        User,
+    )
+    from fleetforge.metrics import PROMETHEUS_CONTENT_TYPE
+    from tests.conftest import client_for, settings_for_tests
+
+    _ = clean_tables
+    sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
+    now = dt.datetime.now(dt.UTC)
+
+    alpha_viewer_tok = issue_token(ADMIN_TOKEN_PREFIX)
+    ui_only_tok = issue_token(ADMIN_TOKEN_PREFIX)
+    pinned_superadmin_tok = issue_token(ADMIN_TOKEN_PREFIX)
+    dev_alpha = "a1b2c3d4e501"
+    dev_beta = "a1b2c3d4e502"
+
+    async with sessionmaker() as s:
+        alpha = Project(slug="alpha-obs", name="Alpha Obs")
+        beta = Project(slug="beta-obs", name="Beta Obs")
+        s.add_all([alpha, beta])
+        await s.flush()
+
+        viewer = User(username="obs-viewer", password_hash="unused", is_superadmin=False)
+        super_u = User(username="obs-super", password_hash="unused", is_superadmin=True)
+        s.add_all([viewer, super_u])
+        await s.flush()
+        s.add(ProjectMember(project_id=alpha.id, user_id=viewer.id, role=ProjectRole.VIEWER))
+
+        s.add_all(
+            [
+                AdminToken(
+                    id=alpha_viewer_tok.token_id,
+                    name="alpha-viewer",
+                    secret_hash=alpha_viewer_tok.secret_hash,
+                    subject="obs-viewer",
+                    user_id=viewer.id,
+                    scopes=["read"],
+                    expires_at=now + dt.timedelta(hours=1),
+                ),
+                AdminToken(
+                    id=ui_only_tok.token_id,
+                    name="ui-only",
+                    secret_hash=ui_only_tok.secret_hash,
+                    subject="ui-pub",
+                    user_id=viewer.id,
+                    scopes=["ui:write"],
+                    expires_at=now + dt.timedelta(hours=1),
+                ),
+                AdminToken(
+                    id=pinned_superadmin_tok.token_id,
+                    name="pinned-super",
+                    secret_hash=pinned_superadmin_tok.secret_hash,
+                    subject="obs-super",
+                    user_id=super_u.id,
+                    project_id=alpha.id,
+                    scopes=["admin"],
+                    expires_at=now + dt.timedelta(hours=1),
+                ),
+                Device(
+                    device_id=dev_alpha,
+                    project_id=alpha.id,
+                    name="Alpha Secret Board Name",
+                    ssid="AlphaCorpWifi",
+                    platform_type="esp32s3",
+                    link_type="wifi",
+                    power_class="always_on",
+                    presence_reported=True,
+                    last_seen=now - dt.timedelta(seconds=5),
+                    enrolled_at=now,
+                ),
+                Device(
+                    device_id=dev_beta,
+                    project_id=beta.id,
+                    name="Beta Secret Board Name",
+                    ssid="BetaCorpWifi",
+                    platform_type="esp32s3",
+                    link_type="wifi",
+                    power_class="always_on",
+                    safe_mode=True,
+                    presence_reported=False,
+                    last_seen=now - dt.timedelta(seconds=10),
+                    enrolled_at=now,
+                ),
+                DeviceMetric(device_id=dev_alpha, name="battery_v", value=3.85, sample_at=now),
+                DeviceMetric(device_id=dev_beta, name="temp_c", value=42.5, sample_at=now),
+                ProjectRollout(
+                    id=uuid_mod.uuid4(),
+                    project_id=alpha.id,
+                    version="2.0.0",
+                    status="open",
+                ),
+            ]
+        )
+        await s.flush()
+        await s.execute(
+            text(
+                "INSERT INTO deploy_events (at, device_id, cmd_id, state, is_terminal) VALUES "
+                "(:req_at, :dev_a, 'cmd-w1', 'requested', false), "
+                "(:end_at, :dev_a, 'cmd-w1', 'confirmed', true), "
+                "(:req_at, :dev_b, 'cmd-w2', 'requested', false), "
+                "(:end_at, :dev_b, 'cmd-w2', 'rolled_back', true)"
+            ),
+            {
+                "req_at": now - dt.timedelta(seconds=20),
+                "end_at": now,
+                "dev_a": dev_alpha,
+                "dev_b": dev_beta,
+            },
+        )
+        await s.commit()
+
+    app = create_app()
+    settings = settings_for_tests(metrics_bearer_token="fleet-scrape-token")
+    app.dependency_overrides[get_sessionmaker] = lambda: sessionmaker
+    app.dependency_overrides[get_settings] = lambda: settings
+
+    async with client_for(app) as client:
+        assert (await client.get("/v1/metrics")).status_code == 401
+        assert (
+            await client.get(
+                "/v1/metrics", headers={"Authorization": f"Bearer {ui_only_tok.token}"}
+            )
+        ).status_code == 403
+
+        # Fleet-wide scrape token sees both projects and never leaks PII/SSID/names.
+        for path in ("/metrics", "/v1/metrics"):
+            resp = await client.get(path, headers={"Authorization": "Bearer fleet-scrape-token"})
+            assert resp.status_code == 200, resp.text
+            assert resp.headers["content-type"].startswith(PROMETHEUS_CONTENT_TYPE)
+            assert 'fleetforge_devices_total{project="alpha-obs",state="online"} 1' in resp.text
+            assert 'fleetforge_devices_total{project="beta-obs",state="safe_mode"} 1' in resp.text
+            assert 'fleetforge_deploy_confirms_total{project="alpha-obs"} 1' in resp.text
+            assert 'fleetforge_deploy_rollbacks_total{project="beta-obs"} 1' in resp.text
+            assert 'fleetforge_wave_latency_seconds_count{project="alpha-obs"} 1' in resp.text
+            assert 'fleetforge_open_rollouts{project="alpha-obs"} 1' in resp.text
+            assert f'device_id="{dev_alpha}",metric="battery_v"}} 3.85' in resp.text
+            assert "AlphaCorpWifi" not in resp.text
+            assert "Beta Secret Board Name" not in resp.text
+
+        # Scoped viewer and pinned superadmin see ONLY alpha-obs, zero beta-obs rows.
+        for tok in (alpha_viewer_tok.token, pinned_superadmin_tok.token):
+            scoped = await client.get("/v1/metrics", headers={"Authorization": f"Bearer {tok}"})
+            assert scoped.status_code == 200
+            assert "alpha-obs" in scoped.text
+            assert "beta-obs" not in scoped.text
+            assert dev_beta not in scoped.text

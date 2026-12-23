@@ -28,4 +28,21 @@ menu "FleetForge OTA Agent"
         help
             Optional PEM override for slot 1 of the OTA verification key ring.
 
+    config FF_NET_SOFTAP_ENABLED
+        bool "Enable authorize-gated SoftAP fallback Wi-Fi provisioning"
+        default n
+        help
+            Compile the fallback SoftAP HTTP provisioning adapter (ff_net_softap.c)
+            for environments without Web Bluetooth Improv.
+
+    config FF_MTLS_ENABLED
+        bool "Enable optional per-device X.509 mTLS (CSR enroll + MQTT/OTA client cert)"
+        default n
+        select MBEDTLS_PEM_WRITE_C
+        help
+            Generate an ECDSA P-256 keypair and PKCS#10 CSR during POST /v1/enroll,
+            persist the issued client certificate and private key in NVS namespace
+            "ff", and attach them to MQTTS and same-origin HTTPS artifact downloads.
+            Requires mbedTLS X509_CSR_WRITE_C, PK_WRITE_C, PEM_WRITE_C, and SECP256R1.
+
 endmenu

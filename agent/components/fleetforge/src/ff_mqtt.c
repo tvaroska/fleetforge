@@ -24,6 +24,7 @@
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "ff_cfg_internal.h"
 #include "ff_identity_internal.h"
 #include "ff_log_internal.h"
 #include "ff_progress.h"
@@ -31,6 +32,7 @@
 #include "ff_sec_internal.h"
 #include "ff_selftest_internal.h"
 #include "ff_sleep_internal.h"
+#include "ff_store_internal.h"
 #include "ff_telemetry_internal.h"
 
 static const char *TAG = "ff-mqtt";
@@ -236,15 +238,27 @@ esp_err_t ff_mqtt_run(const ff_cfg_t *cfg, const ff_cred_t *cred)
     snprintf(s_ctx.topic_cfg, sizeof(s_ctx.topic_cfg), TOPIC_ROOT "/%s/dn/cfg", id);
     snprintf(s_ctx.topic_dn, sizeof(s_ctx.topic_dn), TOPIC_ROOT "/%s/dn/#", id);
 
+    const char *ca_pem = ff_cfg_ca_pem();
+    const char *client_cert = NULL;
+    const char *client_key = NULL;
+    (void)ff_store_load_mtls(&client_cert, &client_key);
+
     const esp_mqtt_client_config_t config = {
         .broker = {
             .address.uri = cfg->mqtt_uri,
-            .verification.crt_bundle_attach = esp_crt_bundle_attach,
+            .verification = {
+                .certificate = ca_pem,
+                .crt_bundle_attach = ca_pem != NULL ? NULL : esp_crt_bundle_attach,
+            },
         },
         .credentials = {
             .client_id = id,
             .username = cred->mqtt_user,
-            .authentication.password = cred->mqtt_pass,
+            .authentication = {
+                .password = cred->mqtt_pass,
+                .certificate = client_cert,
+                .key = client_key,
+            },
         },
         .session = {
             .last_will = {

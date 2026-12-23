@@ -32,6 +32,7 @@ from fleetforge.cli_templates import (
     _sanitize_project_slug,
     render_template_project,
 )
+from fleetforge.tls_ca import TlsError, init_local_tls_dir
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +46,7 @@ class CliContext:
 
 
 CommandHandler = Callable[[argparse.Namespace, CliContext], int]
-UNAUTHENTICATED_COMMANDS = frozenset({"login", "whoami", "logout", "new"})
+UNAUTHENTICATED_COMMANDS = frozenset({"login", "whoami", "logout", "new", "tls"})
 
 
 def _format_device_table(devices: list[dict[str, Any]]) -> str:
@@ -624,6 +625,56 @@ def cmd_dock_sync(args: argparse.Namespace, ctx: CliContext) -> int:
     return 0
 
 
+def cmd_tls(args: argparse.Namespace, ctx: CliContext) -> int:
+    del ctx
+    if args.tls_action != "init":
+        return 2
+    hosts = [*args.host, *([] if args.no_default_sans else ["localhost"])]
+    ips = [*args.ip, *([] if args.no_default_sans else ["127.0.0.1"])]
+    try:
+        bundle = init_local_tls_dir(
+            args.out_dir,
+            hosts=hosts,
+            ips=ips,
+            ca_cn=args.ca_cn,
+            ca_days=args.ca_days,
+            leaf_days=args.leaf_days,
+            force=bool(args.force),
+            reuse_ca=bool(args.reuse_ca),
+        )
+    except (TlsError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    summary = {
+        "out_dir": str(bundle.out_dir),
+        "ca_cert": str(bundle.ca_cert_path),
+        "ca_key": str(bundle.ca_key_path),
+        "server_cert": str(bundle.server_cert_path),
+        "server_key": str(bundle.server_key_path),
+        "fullchain": str(bundle.fullchain_path),
+        "crl": str(bundle.crl_path),
+        "ca_pem_bytes": bundle.ca_pem_bytes,
+        "ca_fingerprint_sha256": bundle.ca_fingerprint_sha256,
+        "server_fingerprint_sha256": bundle.server_fingerprint_sha256,
+        "dns_sans": list(bundle.dns_sans),
+        "ip_sans": list(bundle.ip_sans),
+        "reused_ca": bundle.reused_ca,
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return 0
+    ca_state = "reused" if bundle.reused_ca else "created"
+    print(f"Local TLS bundle ready in {bundle.out_dir} (CA {ca_state}, {bundle.ca_pem_bytes} B)")
+    print(f"  CA cert:     {bundle.ca_cert_path} (sha256:{bundle.ca_fingerprint_sha256})")
+    print(f"  Server cert: {bundle.server_cert_path} (sha256:{bundle.server_fingerprint_sha256})")
+    print(f"  CRL:         {bundle.crl_path}")
+    print(f"  DNS SANs:    {', '.join(bundle.dns_sans) or '(none)'}")
+    print(f"  IP SANs:     {', '.join(bundle.ip_sans) or '(none)'}")
+    print(f"  Board cfg:   python3 agent/tools/ff_cfg.py --ca {bundle.ca_cert_path} ...")
+    return 0
+
+
 COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "login": cmd_login,
     "whoami": cmd_whoami,
@@ -636,4 +687,5 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "logs": cmd_logs,
     "secrets": cmd_secrets,
     "dock-sync": cmd_dock_sync,
+    "tls": cmd_tls,
 }

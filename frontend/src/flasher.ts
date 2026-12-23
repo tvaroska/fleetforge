@@ -19,10 +19,139 @@ export type ChipInfo = {
   /** From `detectFlashSize()`. The check that stops a 2 MB board getting an A/B layout. */
   flashSizeBytes: number
   features: string[]
+  /** Optional chip major revision when supplied by caller/test. */
+  chipRevision?: number | null
 }
 
 /** One write: bytes at an address that came out of the manifest, never out of a constant. */
 export type FlashPart = { label: string; address: number; data: Uint8Array }
+
+export class EfuseSafeguardError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'EfuseSafeguardError'
+  }
+}
+
+export type SecureBootOptIn = {
+  allowSecureBootV2?: boolean
+  confirmNewBoardEfuseBurn?: boolean
+  confirmSignedImages?: boolean
+  isExistingEnrollment?: boolean
+  signedBootloaderVerified?: boolean
+}
+
+export type SecureBootBuildDescriptor = {
+  target?: string
+  partition_layout?: string
+  secure_boot_v2?: boolean
+  parts?: Array<{ name: string; offset: number }>
+}
+
+export type SecureBootCheckInput = SecureBootOptIn & {
+  secureBootV2?: boolean
+  build?: SecureBootBuildDescriptor | null
+  chip?: Pick<ChipInfo, 'chipName' | 'description' | 'chipRevision'> | null
+  parts?: FlashPart[]
+  eraseAll?: boolean
+}
+
+const SB2_LAYOUT_ID = 'ab-4m-sb2-v1'
+const ARDUINO_LAYOUT_ID = 'ab-4m-arduino-v1'
+const SB2_PT_MIN_OFFSET = 0x10000
+const SB2_SECTOR_BYTES = 4096
+
+export function hasSecureBootV2SignatureBlock(bytes: Uint8Array): boolean {
+  if (bytes.length < SB2_SECTOR_BYTES * 2 || bytes.length % SB2_SECTOR_BYTES !== 0) {
+    return false
+  }
+  const sigOffset = bytes.length - SB2_SECTOR_BYTES
+  return bytes[sigOffset] === 0xe7 && bytes[sigOffset + 1] === 0x02
+}
+
+export function parseChipMajorRevision(
+  chip: Pick<ChipInfo, 'description' | 'chipRevision'>,
+): number | null {
+  if (typeof chip.chipRevision === 'number' && Number.isFinite(chip.chipRevision)) {
+    return Math.floor(chip.chipRevision)
+  }
+  const match = /\(revision\s+v?(\d+)(?:\.\d+)?\)/i.exec(chip.description)
+  return match ? Number.parseInt(match[1], 10) : null
+}
+
+export function isSecureBootV2Bundle(input: SecureBootCheckInput): boolean {
+  if (input.secureBootV2 === true || input.build?.secure_boot_v2 === true) {
+    return true
+  }
+  if (input.build?.partition_layout === SB2_LAYOUT_ID) {
+    return true
+  }
+  if (input.build?.partition_layout === ARDUINO_LAYOUT_ID) {
+    return false
+  }
+  const manifestPt = input.build?.parts?.find((part) => part.name === 'partition-table')
+  if (manifestPt !== undefined && manifestPt.offset >= SB2_PT_MIN_OFFSET) {
+    return true
+  }
+  const writePt = input.parts?.find((part) => part.label === 'partition-table')
+  return writePt !== undefined && writePt.address >= SB2_PT_MIN_OFFSET
+}
+
+export function assertSecureBootFlashAllowed(input: SecureBootCheckInput): void {
+  if (!isSecureBootV2Bundle(input)) {
+    return
+  }
+  if (input.eraseAll === true) {
+    throw new EfuseSafeguardError(
+      'eraseAll is forbidden for Hardware Secure Boot v2 bundles.',
+    )
+  }
+  if (input.allowSecureBootV2 !== true) {
+    throw new EfuseSafeguardError(
+      'Hardware Secure Boot v2 flashing is blocked by default because it triggers a one-way ' +
+        'irreversible eFuse burn. Opt in explicitly for newly flashed boards only.',
+    )
+  }
+  if (input.confirmNewBoardEfuseBurn !== true) {
+    throw new EfuseSafeguardError(
+      'Confirm that this target is a newly flashed board and that the one-way Secure Boot v2 ' +
+        'eFuse burn is intended.',
+    )
+  }
+  if (input.isExistingEnrollment === true) {
+    throw new EfuseSafeguardError(
+      'Hardware Secure Boot v2 is for newly flashed boards only and cannot be flashed onto an ' +
+        'already-enrolled board.',
+    )
+  }
+  if (input.chip?.chipName === 'ESP32') {
+    const rev = parseChipMajorRevision(input.chip)
+    if (rev === null || rev < 3) {
+      const label = rev === null ? 'unknown revision' : `revision v${rev}`
+      throw new EfuseSafeguardError(
+        `ESP32 ${label} cannot be verified for Hardware Secure Boot v2 (ECO3 / revision 3.0+ required).`,
+      )
+    }
+  }
+  if (input.signedBootloaderVerified !== true && input.confirmSignedImages !== true) {
+    throw new EfuseSafeguardError(
+      'Confirm that bootloader.bin and app.bin were externally signed with ' +
+        'espsecure.py sign_data --version 2.',
+    )
+  }
+  const bootloader = input.parts?.find((part) => part.label === 'bootloader')
+  if (bootloader !== undefined && !hasSecureBootV2SignatureBlock(bootloader.data)) {
+    throw new EfuseSafeguardError(
+      'bootloader.bin does not carry a 4096-byte-aligned Secure Boot v2 signature sector (0xE7 0x02).',
+    )
+  }
+  const app = input.parts?.find((part) => part.label === 'app')
+  if (app !== undefined && !hasSecureBootV2SignatureBlock(app.data)) {
+    throw new EfuseSafeguardError(
+      'app.bin does not carry a 4096-byte-aligned Secure Boot v2 signature sector (0xE7 0x02).',
+    )
+  }
+}
 
 export type WriteOptions = {
   /*
@@ -38,6 +167,7 @@ export type WriteOptions = {
    */
   /** esptool-js reports COMPRESSED bytes when `compress: true` — `total` is not `part.size`. */
   onProgress: (partIndex: number, written: number, total: number) => void
+  secureBoot?: SecureBootCheckInput
 }
 
 export interface BoardFlasher {

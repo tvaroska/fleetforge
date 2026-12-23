@@ -11,11 +11,65 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "mbedtls/platform_util.h"
 #include "mbedtls/sha256.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#if defined(__has_include)
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+#endif
 
 static const char *TAG = "ff-store";
+
+#if defined(CONFIG_FF_MTLS_ENABLED) && CONFIG_FF_MTLS_ENABLED
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
+static char s_tls_cert[FF_STORE_MAX_TLS_CERT];
+static char s_tls_key[FF_STORE_MAX_TLS_KEY];
+static bool s_tls_loaded;
+static StaticSemaphore_t s_mtls_mutex_buf;
+static SemaphoreHandle_t s_mtls_mutex;
+static portMUX_TYPE s_mtls_init_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void mtls_lock(void)
+{
+    portENTER_CRITICAL(&s_mtls_init_lock);
+    if (s_mtls_mutex == NULL) {
+        s_mtls_mutex = xSemaphoreCreateMutexStatic(&s_mtls_mutex_buf);
+    }
+    SemaphoreHandle_t m = s_mtls_mutex;
+    portEXIT_CRITICAL(&s_mtls_init_lock);
+    if (m != NULL) {
+        (void)xSemaphoreTake(m, portMAX_DELAY);
+    }
+}
+
+static void mtls_unlock(void)
+{
+    if (s_mtls_mutex != NULL) {
+        (void)xSemaphoreGive(s_mtls_mutex);
+    }
+}
+
+static void wipe_mtls_cache_locked(void)
+{
+    mbedtls_platform_zeroize(s_tls_cert, sizeof(s_tls_cert));
+    mbedtls_platform_zeroize(s_tls_key, sizeof(s_tls_key));
+    s_tls_loaded = false;
+}
+
+static void wipe_mtls_cache(void)
+{
+    mtls_lock();
+    wipe_mtls_cache_locked();
+    mtls_unlock();
+}
+#else
+static void wipe_mtls_cache(void) {}
+#endif
 
 /* Read one string key into a fixed buffer.
  *
@@ -299,6 +353,7 @@ esp_err_t ff_store_sync_token(const char *token)
                  esp_err_to_name(err), FF_STORE_NAMESPACE);
         return err;
     }
+    wipe_mtls_cache();
     return ESP_OK;
 }
 
@@ -344,3 +399,114 @@ esp_err_t ff_store_save_rollback_capable(void)
     }
     return err;
 }
+
+#if defined(CONFIG_FF_MTLS_ENABLED) && CONFIG_FF_MTLS_ENABLED
+bool ff_store_load_mtls(const char **out_cert_pem, const char **out_key_pem)
+{
+    if (out_cert_pem == NULL || out_key_pem == NULL) {
+        return false;
+    }
+    *out_cert_pem = NULL;
+    *out_key_pem = NULL;
+    mtls_lock();
+    if (!s_tls_loaded) {
+        nvs_handle_t handle;
+        if (nvs_open(FF_STORE_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
+            mtls_unlock();
+            return false;
+        }
+        esp_err_t c_err = read_string(handle, FF_STORE_KEY_TLS_CERT, s_tls_cert,
+                                      sizeof(s_tls_cert), false);
+        esp_err_t k_err = read_string(handle, FF_STORE_KEY_TLS_KEY, s_tls_key,
+                                      sizeof(s_tls_key), false);
+        nvs_close(handle);
+        if (c_err != ESP_OK || k_err != ESP_OK || s_tls_cert[0] == '\0' || s_tls_key[0] == '\0') {
+            wipe_mtls_cache_locked();
+            mtls_unlock();
+            return false;
+        }
+        s_tls_loaded = true;
+    }
+    *out_cert_pem = s_tls_cert;
+    *out_key_pem = s_tls_key;
+    mtls_unlock();
+    return true;
+}
+
+esp_err_t ff_store_save_mtls(const char *cert_pem, const char *key_pem)
+{
+    if (cert_pem == NULL || key_pem == NULL || cert_pem[0] == '\0' || key_pem[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    size_t cert_len = strlen(cert_pem);
+    size_t key_len = strlen(key_pem);
+    if (cert_len >= FF_STORE_MAX_TLS_CERT || key_len >= FF_STORE_MAX_TLS_KEY) {
+        ESP_LOGE(TAG, "mTLS credential exceeds buffer (%u/%u bytes)", (unsigned)cert_len,
+                 (unsigned)key_len);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    mtls_lock();
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(FF_STORE_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        mtls_unlock();
+        ESP_LOGE(TAG, "cannot open nvs to store mTLS credential: %s", esp_err_to_name(err));
+        return err;
+    }
+    err = nvs_set_str(handle, FF_STORE_KEY_TLS_CERT, cert_pem);
+    if (err == ESP_OK) {
+        err = nvs_set_str(handle, FF_STORE_KEY_TLS_KEY, key_pem);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    if (err != ESP_OK) {
+        wipe_mtls_cache_locked();
+        mtls_unlock();
+        ESP_LOGE(TAG, "cannot store mTLS credential: %s", esp_err_to_name(err));
+        return err;
+    }
+    wipe_mtls_cache_locked();
+    memcpy(s_tls_cert, cert_pem, cert_len + 1);
+    memcpy(s_tls_key, key_pem, key_len + 1);
+    s_tls_loaded = true;
+    mtls_unlock();
+    ESP_LOGI(TAG, "mTLS client certificate stored in NVS (%u bytes)", (unsigned)cert_len);
+    return ESP_OK;
+}
+
+void ff_store_clear_mtls(void)
+{
+    mtls_lock();
+    wipe_mtls_cache_locked();
+    nvs_handle_t handle;
+    if (nvs_open(FF_STORE_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
+        (void)nvs_erase_key(handle, FF_STORE_KEY_TLS_CERT);
+        (void)nvs_erase_key(handle, FF_STORE_KEY_TLS_KEY);
+        (void)nvs_commit(handle);
+        nvs_close(handle);
+    }
+    mtls_unlock();
+}
+#else
+bool ff_store_load_mtls(const char **out_cert_pem, const char **out_key_pem)
+{
+    if (out_cert_pem != NULL) {
+        *out_cert_pem = NULL;
+    }
+    if (out_key_pem != NULL) {
+        *out_key_pem = NULL;
+    }
+    return false;
+}
+
+esp_err_t ff_store_save_mtls(const char *cert_pem, const char *key_pem)
+{
+    (void)cert_pem;
+    (void)key_pem;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+void ff_store_clear_mtls(void) {}
+#endif

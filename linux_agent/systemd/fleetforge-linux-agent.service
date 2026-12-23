@@ -1,0 +1,26 @@
+[Unit]
+Description=Fleetforge Linux A/B OTA Agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/fleetforge/venv/bin/python -m linux_agent run --config /etc/fleetforge/agent.json
+Restart=on-failure
+RestartSec=10
+StateDirectory=fleetforge
+StateDirectoryMode=0700
+ConfigurationDirectory=fleetforge
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/fleetforge /boot/firmware
+
+[Install]
+WantedBy=multi-user.target

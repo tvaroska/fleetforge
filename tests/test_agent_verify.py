@@ -642,13 +642,18 @@ typedef struct {{
 }} ff_cargo_handler_t;
 
 typedef struct {{
-    const char *url; int method; void *crt_bundle_attach; int timeout_ms;
+    const char *url; int method; const char *cert_pem; const char *client_cert_pem;
+    const char *client_key_pem; void *crt_bundle_attach; int timeout_ms;
     bool keep_alive_enable; int buffer_size; int buffer_size_tx;
 }} esp_http_client_config_t;
 typedef struct {{ size_t pos; }} mock_http_t;
 typedef mock_http_t *esp_http_client_handle_t;
 
 static void *esp_crt_bundle_attach = NULL;
+static const char *ff_cfg_ca_pem(void) {{ return NULL; }}
+static const char *ff_cfg_api_base(void) {{ return NULL; }}
+static bool ff_cfg_same_origin(const char *a, const char *b) {{ (void)a; (void)b; return false; }}
+static bool ff_store_load_mtls(const char **c, const char **k) {{ *c = NULL; *k = NULL; return false; }}
 static portMUX_TYPE s_cancel_lock = 0;
 static volatile bool s_running = false;
 static volatile bool s_dock_staging = false;
@@ -1156,6 +1161,7 @@ static int g_improv_stops = 0;
 
 static void dhcp_watchdog_disarm(void) {{}}
 static void improv_ble_window_stop(void) {{ g_improv_stops++; }}
+static void ff_net_softap_window_stop(void) {{}}
 static esp_err_t esp_timer_stop(esp_timer_handle_t h) {{ (void)h; return ESP_OK; }}
 static esp_err_t esp_timer_start_once(esp_timer_handle_t h, uint64_t us) {{ (void)h; (void)us; g_timer_starts++; return ESP_OK; }}
 static esp_err_t esp_event_post(int b, int32_t id, const void *d, size_t l, uint32_t t) {{
@@ -1402,3 +1408,712 @@ int main(void) {{
     run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)  # noqa: S603
     assert run.returncode == 0, run.stdout + run.stderr
     assert "TELEM_ASAN_PASS" in run.stdout
+
+
+def test_softap_fallback_host_gcc_asan_ubsan(tmp_path: Path) -> None:
+    """S-2: Compile and execute real `ff_net_softap.c` under ASan/UBSan + -Wframe-larger-than=1024."""
+    gcc = shutil.which("gcc")
+    assert gcc is not None, "gcc is required"
+
+    wifi_raw = (COMPONENT_SRC / "ff_net_wifi.c").read_text(encoding="utf-8")
+    fn_load_overlay = extract_c_function(wifi_raw, "load_nvs_net_overlay")
+    fn_save_nvs = extract_c_function(wifi_raw, "ff_net_wifi_save_nvs")
+    softap_c_path = COMPONENT_SRC / "ff_net_softap.c"
+    assert softap_c_path.is_file()
+
+    harness_c = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int esp_err_t;
+typedef int portMUX_TYPE;
+typedef int nvs_handle_t;
+typedef void *esp_timer_handle_t;
+typedef void (*esp_timer_cb_t)(void *arg);
+typedef struct {{ esp_timer_cb_t callback; const char *name; }} esp_timer_create_args_t;
+
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_ARG 0x102
+#define ESP_ERR_INVALID_STATE 0x103
+#define ESP_ERR_INVALID_SIZE 0x104
+#define ESP_ERR_NOT_SUPPORTED 0x106
+#define ESP_ERR_NVS_NOT_FOUND 0x1102
+#define NVS_READONLY 0
+#define NVS_READWRITE 1
+#define WIFI_EVENT 1
+#define FF_NET_NVS_NAMESPACE "ff_net"
+#define FF_NET_NVS_MAX 4
+#define FF_CFG_MAX_NETS 4
+#define FF_CFG_MAX_SSID 33
+#define FF_CFG_MAX_PSK 65
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL(l) ((void)(l))
+#define portEXIT_CRITICAL(l) ((void)(l))
+#define ESP_LOGI(tag, fmt, ...) ((void)(tag))
+#define ESP_LOGW(tag, fmt, ...) ((void)(tag))
+
+typedef struct {{ char ssid[FF_CFG_MAX_SSID]; char psk[FF_CFG_MAX_PSK]; }} ff_cfg_net_t;
+typedef struct {{ ff_cfg_net_t nets[FF_CFG_MAX_NETS]; int net_count; }} ff_cfg_t;
+typedef void *esp_netif_t;
+
+static ff_cfg_net_t s_nets[FF_CFG_MAX_NETS];
+static int s_net_count = 0;
+
+static int64_t g_now_us = 0;
+static int g_event_posts = 0;
+static esp_timer_cb_t g_timer_cb = NULL;
+static uint8_t g_rand_byte = 0x2a;
+
+static int64_t esp_timer_get_time(void) {{ return g_now_us; }}
+static void esp_fill_random(void *buf, size_t len) {{
+    uint8_t *b = (uint8_t *)buf;
+    for (size_t i = 0; i < len; i++) b[i] = (uint8_t)(g_rand_byte + (uint8_t)i);
+    g_rand_byte++;
+}}
+static esp_err_t esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *out) {{
+    g_timer_cb = args->callback;
+    *out = (void *)1;
+    return ESP_OK;
+}}
+static esp_err_t esp_timer_stop(esp_timer_handle_t h) {{ (void)h; return ESP_OK; }}
+static esp_err_t esp_timer_start_once(esp_timer_handle_t h, uint64_t us) {{ (void)h; (void)us; return ESP_OK; }}
+static esp_err_t esp_event_post(int b, int32_t id, const void *d, size_t l, int t) {{
+    (void)b; (void)id; (void)d; (void)l; (void)t; g_event_posts++; return ESP_OK;
+}}
+
+typedef struct {{ char key[20]; char val[80]; bool present; }} kv_t;
+static kv_t g_kv[16];
+static esp_err_t nvs_open(const char *ns, int mode, nvs_handle_t *h) {{ (void)ns; (void)mode; *h = 1; return ESP_OK; }}
+static void nvs_close(nvs_handle_t h) {{ (void)h; }}
+static esp_err_t nvs_commit(nvs_handle_t h) {{ (void)h; return ESP_OK; }}
+static esp_err_t nvs_get_str(nvs_handle_t h, const char *k, char *out, size_t *len) {{
+    (void)h;
+    for (int i = 0; i < 16; i++) {{
+        if (g_kv[i].present && strcmp(g_kv[i].key, k) == 0) {{
+            size_t need = strlen(g_kv[i].val) + 1;
+            if (*len < need) return ESP_FAIL;
+            memcpy(out, g_kv[i].val, need);
+            *len = need;
+            return ESP_OK;
+        }}
+    }}
+    return ESP_ERR_NVS_NOT_FOUND;
+}}
+static esp_err_t nvs_set_str(nvs_handle_t h, const char *k, const char *v) {{
+    (void)h;
+    int empty = -1;
+    for (int i = 0; i < 16; i++) {{
+        if (g_kv[i].present && strcmp(g_kv[i].key, k) == 0) {{
+            snprintf(g_kv[i].val, sizeof(g_kv[i].val), "%s", v);
+            return ESP_OK;
+        }}
+        if (!g_kv[i].present && empty < 0) empty = i;
+    }}
+    if (empty >= 0) {{
+        g_kv[empty].present = true;
+        snprintf(g_kv[empty].key, sizeof(g_kv[empty].key), "%s", k);
+        snprintf(g_kv[empty].val, sizeof(g_kv[empty].val), "%s", v);
+    }}
+    return ESP_OK;
+}}
+static esp_err_t nvs_erase_key(nvs_handle_t h, const char *k) {{
+    (void)h;
+    for (int i = 0; i < 16; i++) {{
+        if (g_kv[i].present && strcmp(g_kv[i].key, k) == 0) g_kv[i].present = false;
+    }}
+    return ESP_OK;
+}}
+
+#include "ff_net_softap.c"
+
+volatile bool s_have_ip = false;
+volatile bool s_venue_offline = false;
+
+{fn_load_overlay}
+{fn_save_nvs}
+
+int main(void) {{
+    /* 1. Start window #1: requires physical authorize before submit/JSON works. */
+    assert(ff_net_softap_window_start() == ESP_OK);
+    assert(ff_net_softap_is_active());
+    assert(strlen(s_softap_ap_pass) == 16);
+    assert(strlen(s_softap_pop) == 16);
+    assert(ff_net_softap_submit_credentials(s_softap_pop, "lab", "password123") == ESP_ERR_INVALID_STATE);
+
+    static char body[320];
+    snprintf(body, sizeof(body), "{{\\"pop\\":\\"%s\\",\\"ssid\\":\\"lab\\",\\"psk\\":\\"password123\\"}}", s_softap_pop);
+    assert(ff_net_softap_handle_json(body, strlen(body)) == ESP_ERR_INVALID_STATE);
+
+    /* 2. Window info is hidden until physical authorize, then exposed, then cleared on close. */
+    char info_ssid[33], info_pass[17], info_pop[17];
+    assert(!ff_net_softap_get_window_info(info_ssid, sizeof(info_ssid), info_pass, sizeof(info_pass), info_pop, sizeof(info_pop)));
+    assert(info_pass[0] == '\\0' && info_pop[0] == '\\0');
+    ff_net_wifi_softap_authorize();
+    assert(ff_net_softap_get_window_info(info_ssid, sizeof(info_ssid), info_pass, sizeof(info_pass), info_pop, sizeof(info_pop)));
+    assert(strcmp(info_pass, s_softap_ap_pass) == 0 && strcmp(info_pop, s_softap_pop) == 0);
+    for (int i = 0; i < 4; i++) {{
+        assert(ff_net_softap_submit_credentials("wrongpop12345678", "lab", "password123") == ESP_ERR_INVALID_ARG);
+        assert(ff_net_softap_is_active());
+    }}
+    assert(ff_net_softap_submit_credentials("wrongpop12345678", "lab", "password123") == ESP_ERR_INVALID_ARG);
+    assert(!ff_net_softap_is_active());
+    assert(!ff_net_softap_get_window_info(info_ssid, sizeof(info_ssid), info_pass, sizeof(info_pass), info_pop, sizeof(info_pop)));
+    assert(ff_net_softap_submit_credentials("wrongpop12345678", "lab", "password123") == ESP_ERR_INVALID_STATE);
+
+    /* 3. Cooldown (600 s) blocks immediate reopen; advancing >= 600 s permits open #2. */
+    g_now_us += 599LL * 1000000LL;
+    assert(ff_net_softap_window_start() == ESP_ERR_INVALID_STATE);
+    g_now_us += 2LL * 1000000LL;
+    assert(ff_net_softap_window_start() == ESP_OK);
+
+    /* 4. JSON edge cases: oversize, control chars, invalid SSID/PSK lengths. */
+    ff_net_wifi_softap_authorize();
+    memset(body, 'a', 257);
+    body[257] = '\\0';
+    assert(ff_net_softap_handle_json(body, 257) == ESP_ERR_INVALID_SIZE);
+    assert(ff_net_softap_handle_json("not-json", 8) == ESP_ERR_INVALID_ARG);
+    snprintf(body, sizeof(body), "{{\\"pop\\":\\"%s\\",\\"ssid\\":\\"\\",\\"psk\\":\\"password123\\"}}", s_softap_pop);
+    assert(ff_net_softap_handle_json(body, strlen(body)) == ESP_ERR_INVALID_ARG);
+    snprintf(body, sizeof(body), "{{\\"pop\\":\\"%s\\",\\"ssid\\":\\"bad\\x01ssid\\",\\"psk\\":\\"password123\\"}}", s_softap_pop);
+    assert(ff_net_softap_handle_json(body, strlen(body)) == ESP_ERR_INVALID_ARG);
+    snprintf(body, sizeof(body), "{{\\"pop\\":\\"%s\\",\\"ssid\\":\\"ok-ssid\\",\\"psk\\":\\"short\\"}}", s_softap_pop);
+    assert(ff_net_softap_handle_json(body, strlen(body)) == ESP_ERR_INVALID_ARG);
+    snprintf(body, sizeof(body), "{{\\"pop\\":\\"%s\\",\\"ssid\\":\\"ok-ssid\\",\\"psk\\":\\"%s\\"}}",
+             s_softap_pop, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    assert(ff_net_softap_handle_json(body, strlen(body)) == ESP_ERR_INVALID_ARG);
+
+    /* 5. Valid JSON saves to NVS, closes SoftAP, clears auth, and preserves ff_cfg > NVS priority. */
+    snprintf(body, sizeof(body), "{{\\"pop\\":\\"%s\\",\\"ssid\\":\\"guest-wifi\\",\\"psk\\":\\"guestpass123\\"}}", s_softap_pop);
+    assert(ff_net_softap_handle_json(body, strlen(body)) == ESP_OK);
+    assert(!ff_net_softap_is_active());
+    assert(g_event_posts == 1);
+    assert(ff_net_softap_handle_json(body, strlen(body)) == ESP_ERR_INVALID_STATE);
+
+    static ff_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.net_count = 1;
+    snprintf(cfg.nets[0].ssid, sizeof(cfg.nets[0].ssid), "primary-ffcfg");
+    snprintf(cfg.nets[0].psk, sizeof(cfg.nets[0].psk), "primary-secret");
+    load_nvs_net_overlay(&cfg);
+    assert(s_net_count == 2);
+    assert(strcmp(s_nets[0].ssid, "primary-ffcfg") == 0);
+    assert(strcmp(s_nets[1].ssid, "guest-wifi") == 0);
+
+    /* 6. Timeout closes open #3; open #4 hits 3-opens/boot cap even after cooldown. */
+    g_now_us += 601LL * 1000000LL;
+    assert(ff_net_softap_window_start() == ESP_OK);
+    ff_net_wifi_softap_authorize();
+    g_timer_cb(NULL);
+    assert(!ff_net_softap_is_active());
+    assert(ff_net_softap_submit_credentials(s_softap_pop, "lab", "password123") == ESP_ERR_INVALID_STATE);
+    g_now_us += 601LL * 1000000LL;
+    assert(ff_net_softap_window_start() == ESP_ERR_INVALID_STATE);
+
+    /* 7. Venue Offline Mode suppresses and stops active SoftAP. */
+    s_softap_open_count = 0;
+    s_softap_last_open_us = -SOFTAP_COOLDOWN_US;
+    assert(ff_net_softap_window_start() == ESP_OK);
+    s_venue_offline = true;
+    ff_net_softap_window_stop();
+    assert(!ff_net_softap_is_active());
+    assert(ff_net_softap_window_start() == ESP_ERR_INVALID_STATE);
+
+    puts("SOFTAP_ASAN_PASS");
+    return 0;
+}}
+"""
+    inc_dir = tmp_path / "idf_stubs"
+    inc_dir.mkdir(parents=True)
+    for hdr in ("esp_err.h", "esp_netif.h", "ff_cfg.h"):
+        (inc_dir / hdr).write_text("", encoding="utf-8")
+
+    bin_path = tmp_path / "test_softap_asan"
+    comp = subprocess.run(  # noqa: S603
+        [
+            gcc,
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-format-truncation",
+            "-Wframe-larger-than=1024",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            "-DFF_NET_SOFTAP_HOST_TEST=1",
+            "-I",
+            str(inc_dir),
+            "-I",
+            str(COMPONENT_SRC),
+            "-x",
+            "c",
+            "-",
+            "-o",
+            str(bin_path),
+        ],
+        input=harness_c.encode("utf-8"),
+        capture_output=True,
+    )
+    assert comp.returncode == 0, comp.stderr.decode("utf-8", errors="replace")
+    run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)  # noqa: S603
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "SOFTAP_ASAN_PASS" in run.stdout
+
+
+def test_softap_stubs_when_kconfig_disabled(tmp_path: Path) -> None:
+    """When CONFIG_FF_NET_SOFTAP_ENABLED is unset, ff_net_softap.c compiles to tiny NOT_SUPPORTED stubs."""
+    gcc = shutil.which("gcc")
+    assert gcc is not None
+    stub_harness = """
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef int esp_err_t;
+typedef void *esp_netif_t;
+#define ESP_OK 0
+#define ESP_ERR_NOT_SUPPORTED 0x106
+#define FF_NET_WIFI_INTERNAL_IMPL
+#include "ff_net_softap.c"
+int main(void) {
+    ff_net_wifi_set_softap_enabled(true);
+    ff_net_wifi_softap_authorize();
+    assert(ff_net_softap_window_start() == ESP_ERR_NOT_SUPPORTED);
+    assert(!ff_net_softap_is_active());
+    char s[33], p[17], t[17];
+    assert(!ff_net_softap_get_window_info(s, sizeof(s), p, sizeof(p), t, sizeof(t)));
+    assert(ff_net_softap_submit_credentials("x", "y", "z") == ESP_ERR_NOT_SUPPORTED);
+    assert(ff_net_softap_handle_json("{}", 2) == ESP_ERR_NOT_SUPPORTED);
+    ff_net_softap_window_stop();
+    puts("SOFTAP_STUB_PASS");
+    return 0;
+}
+"""
+    # Strip the non-host ESP-IDF header block via -DFF_NET_SOFTAP_NO_IDF_HEADERS? No, provide fake empty headers in tmp_path.
+    inc_dir = tmp_path / "idf_stubs"
+    (inc_dir / "freertos").mkdir(parents=True)
+    for hdr in (
+        "esp_event.h",
+        "esp_http_server.h",
+        "esp_log.h",
+        "esp_random.h",
+        "esp_timer.h",
+        "esp_wifi.h",
+        "esp_err.h",
+        "esp_netif.h",
+        "sdkconfig.h",
+        "freertos/FreeRTOS.h",
+    ):
+        (inc_dir / hdr).write_text("", encoding="utf-8")
+    bin_path = tmp_path / "test_softap_stub"
+    comp = subprocess.run(  # noqa: S603
+        [
+            gcc,
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wframe-larger-than=1024",
+            "-I",
+            str(inc_dir),
+            "-I",
+            str(COMPONENT_SRC.parent / "include"),
+            "-I",
+            str(COMPONENT_SRC),
+            "-x",
+            "c",
+            "-",
+            "-o",
+            str(bin_path),
+        ],
+        input=stub_harness.encode("utf-8"),
+        capture_output=True,
+    )
+    assert comp.returncode == 0, comp.stderr.decode("utf-8", errors="replace")
+    run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)  # noqa: S603
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "SOFTAP_STUB_PASS" in run.stdout
+
+
+def test_secure_boot_v2_profiles_manifest_verify_and_sign_tool(tmp_path: Path) -> None:
+    """S-1: Secure Boot v2 profiles, parity, manifest identity, verify_bundle, and sign_secureboot."""
+    import hashlib
+    import importlib.util
+    import json
+    import os
+    import struct
+
+    repo_root = Path(__file__).resolve().parents[1]
+    agent_dir = repo_root / "agent"
+    tpl_dir = repo_root / "templates" / "esp-idf"
+
+    # 1. Byte-identical parity for partitions.secureboot.csv and sdkconfig.secureboot.
+    assert (agent_dir / "partitions.secureboot.csv").read_bytes() == (
+        tpl_dir / "partitions.secureboot.csv"
+    ).read_bytes()
+    assert (agent_dir / "sdkconfig.secureboot").read_bytes() == (
+        tpl_dir / "sdkconfig.secureboot"
+    ).read_bytes()
+    assert (agent_dir / "sdkconfig.secureboot.esp32").read_bytes() == (
+        tpl_dir / "sdkconfig.secureboot.esp32"
+    ).read_bytes()
+    sb_cfg = (agent_dir / "sdkconfig.secureboot").read_text(encoding="utf-8")
+    for line in (
+        "CONFIG_SECURE_BOOT=y",
+        "CONFIG_SECURE_BOOT_V2_ENABLED=y",
+        "CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n",
+        "CONFIG_PARTITION_TABLE_OFFSET=0x10000",
+        "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y",
+    ):
+        assert line in sb_cfg
+    assert "CONFIG_ESP32_REV_MIN_3=y" in (agent_dir / "sdkconfig.secureboot.esp32").read_text(
+        encoding="utf-8"
+    )
+    assert "cloudbuild" not in (tpl_dir / "justfile").read_text(encoding="utf-8")
+    assert "cloudbuild" not in (tpl_dir / "README.md").read_text(encoding="utf-8")
+
+    # 2. Load tools by path (stdlib-only inside agent/tools).
+    from types import ModuleType
+
+    def _load(name: str, rel: str) -> ModuleType:
+        spec = importlib.util.spec_from_file_location(name, agent_dir / "tools" / rel)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    import sys
+
+    sys.path.insert(0, str(agent_dir / "tools"))
+    try:
+        make_manifest = _load("make_manifest_sb2", "make_manifest.py")
+        verify_bundle = _load("verify_bundle_sb2", "verify_bundle.py")
+        sign_sb2 = _load("sign_secureboot_sb2", "sign_secureboot.py")
+    finally:
+        sys.path.pop(0)
+
+    # 3. Synthesize a valid SBv2 bundle and check make_manifest + verify_bundle.
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    boot_bytes = b"\xe9" + b"\x00" * 4095
+    rel_pem_1 = (
+        b"-----BEGIN PUBLIC KEY-----\n"
+        b"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE1111111111111111111111111111\n"
+        b"1111111111111111111111111111111111111111111111111111111111111111\n"
+        b"-----END PUBLIC KEY-----\n"
+    )
+    rel_pem_2 = (
+        b"-----BEGIN PUBLIC KEY-----\n"
+        b"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2222222222222222222222222222\n"
+        b"2222222222222222222222222222222222222222222222222222222222222222\n"
+        b"-----END PUBLIC KEY-----\n"
+    )
+    app_desc = struct.pack(
+        "<II8x32s32s16s16s32s",
+        0xABCD5432,
+        0,
+        b"0.11.1",
+        b"fleetforge-agent",
+        b"12:00:00",
+        b"Dec 23 2026",
+        b"v5.5.5",
+    )
+    app_bytes = b"\x00" * 0x20 + app_desc + rel_pem_1 + rel_pem_2
+    pt_entry = struct.Struct("<2sBBLL16sL")
+    pt_bytes = (
+        pt_entry.pack(b"\xaa\x50", 0x01, 0x40, 0x1A000, 0x1000, b"ff_cfg", 0)
+        + pt_entry.pack(b"\xaa\x50", 0x00, 0x10, 0x20000, 1966080, b"ota_0", 0)
+        + pt_entry.pack(b"\xaa\x50", 0x00, 0x11, 0x200000, 1966080, b"ota_1", 0)
+        + b"\xeb\xeb"
+        + b"\x00" * (pt_entry.size - 2)
+    )
+    (build_dir / "bootloader.bin").write_bytes(boot_bytes)
+    (build_dir / "partition-table.bin").write_bytes(pt_bytes)
+    (build_dir / "ota-data-initial.bin").write_bytes(b"\xff" * 8192)
+    (build_dir / "app.bin").write_bytes(app_bytes)
+    (build_dir / "flasher_args.json").write_text(
+        json.dumps(
+            {
+                "bootloader": {"offset": "0x1000", "file": "bootloader.bin"},
+                "partition-table": {"offset": "0x10000", "file": "partition-table.bin"},
+                "otadata": {"offset": "0x17000", "file": "ota-data-initial.bin"},
+                "app": {"offset": "0x20000", "file": "app.bin"},
+                "flash_settings": {"flash_size": "4MB"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    resolved_cfg = tmp_path / "sdkconfig.resolved"
+    base_sb_resolved = (
+        "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y\n"
+        "CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y\n"
+        "CONFIG_MBEDTLS_HAVE_TIME_DATE=y\n"
+        "CONFIG_SECURE_BOOT=y\n"
+        "CONFIG_SECURE_BOOT_V2_ENABLED=y\n"
+        "CONFIG_PARTITION_TABLE_OFFSET=0x10000\n"
+        "CONFIG_ESP32_REV_MIN_3=y\n"
+        "CONFIG_FF_OTA_REQUIRE_SIGNATURE=y\n"
+    )
+    resolved_cfg.write_text(base_sb_resolved, encoding="utf-8")
+    (build_dir / "project_description.json").write_text(
+        json.dumps({"target": "esp32", "config_file": str(resolved_cfg)}),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "bundle_sb2"
+    rc = make_manifest.main(
+        [
+            "--build-dir",
+            str(build_dir),
+            "--out",
+            str(out_dir),
+            "--partitions",
+            str(agent_dir / "partitions.secureboot.csv"),
+            "--secure-boot-v2",
+        ]
+    )
+    assert rc == 0
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["secure_boot_v2"] is True
+    assert manifest["partition_layout"] == "ab-4m-sb2-v1"
+    assert manifest["config_partition"]["offset"] == 0x1A000
+    assert make_manifest.build_identity(manifest) == manifest["build_digest"]
+
+    # Default verify_bundle MUST reject SBv2 bundle; --allow-secure-boot-v2 passes.
+    with pytest.raises(verify_bundle.BundleError, match="without --allow-secure-boot-v2"):
+        verify_bundle.verify(out_dir)
+    verified = verify_bundle.verify(out_dir, allow_secure_boot_v2=True)
+    assert verified["secure_boot_v2"] is True
+
+    # Manifest-only secure_boot_v2: true with clean non-SBv2 sdkconfig MUST still be rejected by default.
+    clean_resolved = (
+        "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y\n"
+        "CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y\n"
+        "CONFIG_MBEDTLS_HAVE_TIME_DATE=y\n"
+        "CONFIG_FF_OTA_REQUIRE_SIGNATURE=y\n"
+    )
+    (out_dir / "sdkconfig.resolved").write_text(clean_resolved, encoding="utf-8")
+    manifest["config_sha256"] = hashlib.sha256(clean_resolved.encode("utf-8")).hexdigest()
+    manifest["build_digest"] = make_manifest.build_identity(manifest)
+    (out_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(verify_bundle.BundleError, match="without --allow-secure-boot-v2"):
+        verify_bundle.verify(out_dir)
+
+    # Reject missing CONFIG_ESP32_REV_MIN_3=y on classic esp32 and missing CONFIG_FF_OTA_REQUIRE_SIGNATURE=y.
+    no_eco3 = base_sb_resolved.replace("CONFIG_ESP32_REV_MIN_3=y\n", "")
+    (out_dir / "sdkconfig.resolved").write_text(no_eco3, encoding="utf-8")
+    manifest["config_sha256"] = hashlib.sha256(no_eco3.encode("utf-8")).hexdigest()
+    manifest["build_digest"] = make_manifest.build_identity(manifest)
+    (out_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(verify_bundle.BundleError, match="CONFIG_ESP32_REV_MIN_3"):
+        verify_bundle.verify(out_dir, allow_secure_boot_v2=True)
+
+    no_sig = base_sb_resolved.replace("CONFIG_FF_OTA_REQUIRE_SIGNATURE=y\n", "")
+    (out_dir / "sdkconfig.resolved").write_text(no_sig, encoding="utf-8")
+    manifest["config_sha256"] = hashlib.sha256(no_sig.encode("utf-8")).hexdigest()
+    manifest["build_digest"] = make_manifest.build_identity(manifest)
+    (out_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(verify_bundle.BundleError, match="CONFIG_FF_OTA_REQUIRE_SIGNATURE"):
+        verify_bundle.verify(out_dir, allow_secure_boot_v2=True)
+
+    # Reject unsigned bootloader that fits below 0x10000 only before 4 KB SBv2 signature padding.
+    padded_overlap = json.loads(json.dumps(manifest))
+    for part in padded_overlap["parts"]:
+        if part["name"] == "bootloader":
+            part["size"] = 0xE500
+    (out_dir / "manifest.json").write_text(json.dumps(padded_overlap), encoding="utf-8")
+    with pytest.raises(verify_bundle.BundleError, match="overlapping"):
+        verify_bundle.verify(out_dir, allow_secure_boot_v2=True)
+
+    # Reject in-build signing, V1/flash encryption, and bootloader overlap.
+    (out_dir / "sdkconfig.resolved").write_text(
+        base_sb_resolved + "CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=y\n",
+        encoding="utf-8",
+    )
+    manifest["config_sha256"] = hashlib.sha256(
+        (out_dir / "sdkconfig.resolved").read_bytes()
+    ).hexdigest()
+    manifest["build_digest"] = make_manifest.build_identity(manifest)
+    (out_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(verify_bundle.BundleError, match="BUILD_SIGNED_BINARIES"):
+        verify_bundle.verify(out_dir, allow_secure_boot_v2=True)
+
+    (out_dir / "sdkconfig.resolved").write_text(
+        base_sb_resolved + "CONFIG_SECURE_FLASH_ENC_ENABLED=y\n",
+        encoding="utf-8",
+    )
+    manifest["config_sha256"] = hashlib.sha256(
+        (out_dir / "sdkconfig.resolved").read_bytes()
+    ).hexdigest()
+    manifest["build_digest"] = make_manifest.build_identity(manifest)
+    (out_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(verify_bundle.BundleError, match="forbidden eFuse"):
+        verify_bundle.verify(out_dir, allow_secure_boot_v2=True)
+
+    (out_dir / "sdkconfig.resolved").write_text(
+        base_sb_resolved + "CONFIG_SECURE_BOOT_INSECURE=y\n",
+        encoding="utf-8",
+    )
+    manifest["config_sha256"] = hashlib.sha256(
+        (out_dir / "sdkconfig.resolved").read_bytes()
+    ).hexdigest()
+    manifest["build_digest"] = make_manifest.build_identity(manifest)
+    (out_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(verify_bundle.BundleError, match="forbidden eFuse"):
+        verify_bundle.verify(out_dir, allow_secure_boot_v2=True)
+
+    # ESP-IDF v5.5.5 omits `bootloader` from flasher_args.json under CONFIG_SECURE_BOOT=y
+    # and writes its offset/path to flash_bootloader_args instead (escape_cause: fake_drift).
+    (build_dir / "bootloader").mkdir(exist_ok=True)
+    (build_dir / "bootloader" / "bootloader.bin").write_bytes(
+        (build_dir / "bootloader.bin").read_bytes()
+    )
+    (build_dir / "flasher_args.json").write_text(
+        json.dumps(
+            {
+                "partition-table": {"offset": "0x10000", "file": "partition-table.bin"},
+                "otadata": {"offset": "0x17000", "file": "ota-data-initial.bin"},
+                "app": {"offset": "0x20000", "file": "app.bin"},
+                "flash_settings": {"flash_size": "4MB"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (build_dir / "flash_bootloader_args").write_text(
+        "--flash_mode dio --flash_freq 80m --flash_size 4MB\n0x0 bootloader/bootloader.bin\n",
+        encoding="utf-8",
+    )
+    (build_dir / "project_description.json").write_text(
+        json.dumps({"target": "esp32s3", "config_file": str(resolved_cfg)}),
+        encoding="utf-8",
+    )
+    # Non-SBv2 build must still refuse a missing flasher_args.json bootloader entry.
+    assert (
+        make_manifest.main(
+            [
+                "--build-dir",
+                str(build_dir),
+                "--out",
+                str(tmp_path / "bundle_no_bl"),
+                "--partitions",
+                str(agent_dir / "partitions.secureboot.csv"),
+            ]
+        )
+        == 1
+    )
+    out_sb2_s3 = tmp_path / "bundle_sb2_s3"
+    assert (
+        make_manifest.main(
+            [
+                "--build-dir",
+                str(build_dir),
+                "--out",
+                str(out_sb2_s3),
+                "--partitions",
+                str(agent_dir / "partitions.secureboot.csv"),
+                "--secure-boot-v2",
+            ]
+        )
+        == 0
+    )
+    s3_manifest = verify_bundle.verify(out_sb2_s3, allow_secure_boot_v2=True)
+    s3_bl = next(p for p in s3_manifest["parts"] if p["name"] == "bootloader")
+    assert s3_bl["offset"] == 0x0
+
+    # 4. sign_secureboot.py guards: refuses repo keyfile, refuses ecdsa256 on esp32, never burns eFuses.
+    sign_src = (agent_dir / "tools" / "sign_secureboot.py").read_text(encoding="utf-8")
+    assert "espefuse" not in sign_src
+    assert "burn_" not in sign_src
+    with pytest.raises(sign_sb2.SecureBootToolError, match="inside repository"):
+        sign_sb2.build_keygen_command(keyfile=repo_root / "sb2.pem", target="esp32")
+    for rsa_only in ("esp32", "esp32s2", "esp32s3", "esp32c3", "esp32h2", "esp32p4"):
+        assert sign_sb2.resolve_scheme(rsa_only, None) == "rsa3072"
+        with pytest.raises(sign_sb2.SecureBootToolError, match="rsa3072 only"):
+            sign_sb2.build_keygen_command(
+                keyfile=tmp_path / "ext.pem", target=rsa_only, scheme="ecdsa256"
+            )
+    assert sign_sb2.resolve_scheme("esp32c2", None) == "ecdsa256"
+    with pytest.raises(sign_sb2.SecureBootToolError, match="ecdsa256 only"):
+        sign_sb2.build_keygen_command(
+            keyfile=tmp_path / "ext.pem", target="esp32c2", scheme="rsa3072"
+        )
+    assert sign_sb2.resolve_scheme("esp32c6", "rsa3072") == "rsa3072"
+    assert sign_sb2.resolve_scheme("esp32c6", "ecdsa256") == "ecdsa256"
+
+    fake_espsecure = tmp_path / "fake_espsecure.py"
+    fake_espsecure.write_text(
+        "#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n"
+        "if sys.argv[1] == 'generate_signing_key':\n    Path(sys.argv[-1]).write_text('KEY')\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_espsecure, 0o700)
+    ext_key = tmp_path / "outside_key.pem"
+    assert (
+        sign_sb2.main(
+            [
+                "--dry-run",
+                "--espsecure-bin",
+                str(fake_espsecure),
+                "keygen",
+                "--target",
+                "esp32",
+                "--keyfile",
+                str(ext_key),
+            ]
+        )
+        == 0
+    )
+    assert not ext_key.exists()
+    assert (
+        sign_sb2.main(
+            [
+                "--espsecure-bin",
+                str(fake_espsecure),
+                "keygen",
+                "--target",
+                "esp32",
+                "--keyfile",
+                str(ext_key),
+            ]
+        )
+        == 0
+    )
+    assert (ext_key.stat().st_mode & 0o777) == 0o600
+    assert (
+        sign_sb2.main(
+            [
+                "--espsecure-bin",
+                str(fake_espsecure),
+                "keygen",
+                "--target",
+                "esp32",
+                "--keyfile",
+                str(ext_key),
+            ]
+        )
+        == 1
+    )
+    assert (
+        sign_sb2.main(
+            [
+                "--dry-run",
+                "--espsecure-bin",
+                str(fake_espsecure),
+                "sign",
+                "--keyfile",
+                str(ext_key),
+                "--bundle-dir",
+                str(out_dir),
+                "--out-dir",
+                str(tmp_path / "signed"),
+            ]
+        )
+        == 0
+    )

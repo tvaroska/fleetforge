@@ -36,9 +36,20 @@ import {
 } from './api'
 import { buildFfCfgFields, encodeFfCfg, validateFfCfg, type FlashConfigInput } from './ffcfg'
 import { describeWriteFailure, type FlashFailure } from './flashFailure'
-import type { BoardFlasher, ChipInfo, FlashPart, FlasherFactory } from './flasher'
+import type {
+  BoardFlasher,
+  ChipInfo,
+  FlashPart,
+  FlasherFactory,
+  SecureBootOptIn,
+} from './flasher'
 import { findPartition, parsePartitionTable } from './partitionTable'
-import { defaultFlasherFactory, explainFlashError } from './flasher'
+import {
+  assertSecureBootFlashAllowed,
+  defaultFlasherFactory,
+  explainFlashError,
+  isSecureBootV2Bundle,
+} from './flasher'
 
 export type Phase = 'idle' | 'connecting' | 'detected' | 'flashing' | 'done' | 'error'
 
@@ -59,6 +70,7 @@ export type FlashRequest = {
   config: FlashConfigInput
   baudRate: number
   groupId?: string | null
+  secureBoot?: SecureBootOptIn
 }
 
 /**
@@ -434,6 +446,11 @@ export function useFlashBoard({
         const manifest = await api.agentManifest()
         const selected = selectBuild(manifest, detected)
         checkFlashable(selected, detected)
+        assertSecureBootFlashAllowed({
+          ...(request.secureBoot ?? {}),
+          build: selected,
+          chip: detected,
+        })
         setBuild(selected)
 
         // Download and verify every part BEFORE minting so a garbled download costs no token.
@@ -443,6 +460,19 @@ export function useFlashBoard({
           const bytes = await api.agentPart(selected.target, part.name, selected.partition_layout)
           await verifyPart(part, bytes)
           downloaded.set(part.name, bytes)
+        }
+
+        if (isSecureBootV2Bundle({ ...(request.secureBoot ?? {}), build: selected })) {
+          assertSecureBootFlashAllowed({
+            ...(request.secureBoot ?? {}),
+            build: selected,
+            chip: detected,
+            parts: selected.parts.map((part) => ({
+              label: part.name,
+              address: part.offset,
+              data: downloaded.get(part.name) ?? new Uint8Array(0),
+            })),
+          })
         }
 
         // Mint last: single-use credential only once every check and part download succeeded.
@@ -469,6 +499,11 @@ export function useFlashBoard({
               written,
               total,
             })
+          },
+          secureBoot: {
+            ...(request.secureBoot ?? {}),
+            build: selected,
+            chip: detected,
           },
         })
         writing = false

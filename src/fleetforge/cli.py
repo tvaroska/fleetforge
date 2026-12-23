@@ -27,6 +27,7 @@ Git-driven fast iteration loop (`CI-CD-cli-1` / CUJ-2):
   context from a board.
 * `secrets` — list, set/rotate, or delete encrypted project secrets (`ff_sec`).
 * `dock-sync` — sync an offline USB-C pit dock bundle for a device.
+* `tls init` — generate a DNS-free local ECDSA P-256 root CA, SAN server leaf, and CRL.
 """
 
 from __future__ import annotations
@@ -389,6 +390,73 @@ def _add_device_subparsers(
     )
 
 
+def _add_tls_subparsers(
+    sub: argparse._SubParsersAction[Any], common: argparse.ArgumentParser
+) -> None:
+    tls_p = sub.add_parser(
+        "tls",
+        parents=[common],
+        help="Local-CA TLS helpers for DNS-free LAN and self-hosted stacks",
+    )
+    tls_sub = tls_p.add_subparsers(dest="tls_action", required=True)
+    init_p = tls_sub.add_parser(
+        "init",
+        parents=[common],
+        help="Generate an ECDSA P-256 local root CA, DNS/IP SAN server leaf, and initial CRL",
+    )
+    init_p.add_argument(
+        "--out-dir",
+        type=Path,
+        default=Path("secrets/tls"),
+        help="Output directory for ca.pem, ca.key, server.pem, server.key, fullchain.pem, crl/crl.pem",
+    )
+    init_p.add_argument(
+        "--host",
+        action="append",
+        default=[],
+        help="DNS Subject Alternative Name (repeatable, e.g. fleetforge.local)",
+    )
+    init_p.add_argument(
+        "--ip",
+        action="append",
+        default=[],
+        help="IP Subject Alternative Name (repeatable, e.g. 192.168.1.50)",
+    )
+    init_p.add_argument(
+        "--no-default-sans",
+        action="store_true",
+        help="Do not automatically include localhost and 127.0.0.1 in the server leaf SANs",
+    )
+    init_p.add_argument(
+        "--ca-cn",
+        default="Fleetforge Local CA",
+        help="Common Name for the generated root CA (default: Fleetforge Local CA)",
+    )
+    init_p.add_argument(
+        "--ca-days",
+        type=int,
+        default=3650,
+        help="Root CA validity in days (1..7300, default: 3650)",
+    )
+    init_p.add_argument(
+        "--leaf-days",
+        type=int,
+        default=397,
+        help="Server leaf validity in days (1..3650, default: 397)",
+    )
+    init_p.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing TLS files (or only leaf files when paired with --reuse-ca)",
+    )
+    init_p.add_argument(
+        "--reuse-ca",
+        action="store_true",
+        help="Keep existing ca.pem/ca.key and re-issue only the server leaf",
+    )
+    init_p.add_argument("--json", action="store_true", help="Output metadata as JSON")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -433,6 +501,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_auth_subparsers(sub, common)
     _add_project_subparsers(sub, common)
     _add_device_subparsers(sub, common)
+    _add_tls_subparsers(sub, common)
     return parser
 
 

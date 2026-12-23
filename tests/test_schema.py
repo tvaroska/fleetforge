@@ -36,6 +36,7 @@ EXPECTED_TABLES = {
     "deploy_events",
     "deploy_policies",
     "deploy_policy_runs",
+    "device_certificates",
     "device_commands",
     "device_faults",
     "device_groups",
@@ -47,6 +48,8 @@ EXPECTED_TABLES = {
     "devices",
     "enrollment_tokens",
     "gateway_relays",
+    "mcp_mrtr_nonces",
+    "mcp_tasks",
     "partition_profiles",
     "project_members",
     "project_rollouts",
@@ -484,6 +487,39 @@ async def test_migration_upgrade_downgrade_with_populated_rows(engine: AsyncEngi
                     ),
                     {"aid": action_id},
                 )
+                await conn.execute(
+                    text(
+                        "INSERT INTO device_certificates (device_id, project_id, serial_hex, "
+                        "fingerprint_sha256, subject_cn, cert_pem, not_before, not_after, "
+                        "issued_by) VALUES ('a4cf12b3de01', :pid, '1a2b3c', :fp, 'a4cf12b3de01', "
+                        "'-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n', "
+                        "now() - interval '1 minute', now() + interval '30 days', 'test')"
+                    ),
+                    {"pid": project_id, "fp": sha_a},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO mcp_mrtr_nonces (jti, token_id, project_id, tool_name, "
+                        "args_sha256, expires_at) VALUES ('jti-mig-1', gen_random_uuid(), :pid, "
+                        "'device_reboot', :sha, now() + interval '5 minutes')"
+                    ),
+                    {"pid": project_id, "sha": sha_a},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO mcp_tasks (project_id, owner_token_id, owner_subject, "
+                        "tool_name, status, args_json, args_sha256, expires_at) VALUES (:pid, "
+                        "gen_random_uuid(), 'ops', 'cohort_rollout', 'working', "
+                        "CAST('{}' AS jsonb), :sha, now() + interval '1 day')"
+                    ),
+                    {"pid": project_id, "sha": sha_a},
+                )
+
+            # Verify 0025 -> 0023 -> head round-trip cleanly with populated 0024/0025 rows.
+            await run_alembic(url, "downgrade", "0023")
+            tables_0023 = await _tables_in(url)
+            assert {"device_certificates", "mcp_mrtr_nonces", "mcp_tasks"}.isdisjoint(tables_0023)
+            await run_alembic(url, "upgrade", "head")
 
             # Downgrade all the way back to 0010 with every table populated, then verify all 9
             # pre-0011 seeded tables survived intact.
@@ -553,8 +589,66 @@ async def test_migration_upgrade_downgrade_with_populated_rows(engine: AsyncEngi
                     ),
                     {"aid": act_id},
                 )
+                await conn.execute(
+                    text(
+                        "INSERT INTO device_certificates (device_id, project_id, serial_hex, "
+                        "fingerprint_sha256, subject_cn, cert_pem, not_before, not_after) "
+                        "VALUES ('a4cf12b3de01', :pid, 'cafebabe', :fp, 'a4cf12b3de01', "
+                        "'-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n', "
+                        "now() - interval '1 minute', now() + interval '30 days')"
+                    ),
+                    {"pid": project_id, "fp": sha_b},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO mcp_mrtr_nonces (jti, token_id, project_id, tool_name, "
+                        "args_sha256, expires_at) VALUES ('jti-casc-1', gen_random_uuid(), :pid, "
+                        "'device_reboot', :sha, now() + interval '5 minutes')"
+                    ),
+                    {"pid": project_id, "sha": sha_b},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO mcp_tasks (project_id, owner_token_id, owner_subject, "
+                        "tool_name, status, args_json, args_sha256, expires_at) VALUES (:pid, "
+                        "gen_random_uuid(), 'ops', 'cohort_rollout', 'completed', "
+                        "CAST('{}' AS jsonb), :sha, now() + interval '1 day')"
+                    ),
+                    {"pid": project_id, "sha": sha_b},
+                )
+                # device_certificates uses ON DELETE RESTRICT so hard deletes cannot resurrect revoked certs.
+                with pytest.raises(IntegrityError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text("DELETE FROM devices WHERE device_id = 'a4cf12b3de01'")
+                        )
+                await conn.execute(
+                    text("DELETE FROM device_certificates WHERE device_id = 'a4cf12b3de01'")
+                )
                 await conn.execute(text("DELETE FROM devices WHERE device_id = 'a4cf12b3de01'"))
-                for tbl in ("device_surfaces", "surface_actions", "surface_idem"):
+                for tbl in (
+                    "device_surfaces",
+                    "surface_actions",
+                    "surface_idem",
+                    "device_certificates",
+                ):
+                    assert await conn.scalar(text(f"SELECT count(*) FROM {tbl}")) == 0  # noqa: S608
+                await conn.execute(
+                    text("DELETE FROM artifact_versions WHERE project_id = :pid"),
+                    {"pid": project_id},
+                )
+                await conn.execute(
+                    text("DELETE FROM device_groups WHERE project_id = :pid"),
+                    {"pid": project_id},
+                )
+                await conn.execute(
+                    text("DELETE FROM project_members WHERE project_id = :pid"),
+                    {"pid": project_id},
+                )
+                await conn.execute(
+                    text("DELETE FROM projects WHERE id = :pid"), {"pid": project_id}
+                )
+                for tbl in ("mcp_mrtr_nonces", "mcp_tasks"):
                     assert await conn.scalar(text(f"SELECT count(*) FROM {tbl}")) == 0  # noqa: S608
         finally:
             await db_engine.dispose()

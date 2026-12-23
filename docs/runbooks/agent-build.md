@@ -66,6 +66,36 @@ For standalone ESP-IDF consumer projects, pass `-DFF_OTA_PRODUCTION_BUILD=1
 `agent/tools/verify_bundle.py --production` refuse empty slots, missing PEM headers, or
 committed dev key markers, and verify that `app.bin` embeds two distinct non-dev public keys.
 
+## Opt-in Hardware Secure Boot v2 (`ab-4m-sb2-v1`, new boards only)
+
+Default builds (`ab-4m-v1`) never enable `CONFIG_SECURE_BOOT*` and leave eFuses untouched.
+For **newly flashed boards only**, an opt-in Secure Boot v2 profile (`agent/sdkconfig.secureboot`,
+`agent/sdkconfig.secureboot.esp32` for ESP32 ECO3/rev 3+, and `agent/partitions.secureboot.csv`)
+places the partition table at `0x10000` (`ff_cfg` at `0x1A000`, `ota_0`/`ota_1` at `0x20000`/`0x200000`).
+
+> **Irreversible hardware change:** Secure Boot v2 burns a **one-way, irreversible eFuse** on
+> first boot. It can **never** be OTA-upgraded onto existing `ab-4m-v1` boards. Private signing
+> keys never enter the container (`CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n`).
+
+```bash
+# 1. Generate a Secure Boot v2 key OUTSIDE the repository
+just agent-sign-secureboot keygen --target esp32 --keyfile ~/.secrets/sb2-esp32.pem
+
+# 2. Build & verify unsigned SBv2 bundle (requires production OTA keys)
+just agent-build-secureboot esp32 \
+  primary_pubkey=/path/to/release-primary-pub.pem \
+  secondary_pubkey=/path/to/release-secondary-pub.pem
+
+# 3. Sign bootloader.bin + app.bin externally before flashing
+just agent-sign-secureboot sign --keyfile ~/.secrets/sb2-esp32.pem \
+  --bundle-dir agent/dist/esp32.ab-4m-sb2-v1 --out-dir /tmp/sb2-signed
+```
+
+`ab-4m-sb2-v1` is **offline-flash-only** for initial provisioning and is intentionally not
+registered in `BUILTIN_LAYOUTS` or published by `just agent-publish`. When deploying OTA
+updates to already-flashed `ab-4m-sb2-v1` boards, adopt the detected partition profile in
+Fleetforge via `/v1/partition-profiles` (PATCH `/v1/partition-profiles/{sha256}`).
+
 ## Disk is the number-one failure mode
 
 `espressif/idf:v5.5.5` unpacks to **~8.9 GB**, and the pull needs headroom on top of

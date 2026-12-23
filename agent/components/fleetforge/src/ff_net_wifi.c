@@ -345,6 +345,7 @@ static void end_cycle_wait(void)
                  s_visible_count, s_net_count, s_retry_ms / 1000);
     }
     improv_ble_window_start();
+    (void)ff_net_softap_window_start();
     int delay_ms = s_retry_ms;
     s_retry_ms = s_retry_ms * 2 > WIFI_RETRY_MAX_MS ? WIFI_RETRY_MAX_MS : s_retry_ms * 2;
     retry_timer_arm(RETRY_BEGIN_CYCLE, delay_ms);
@@ -528,6 +529,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         const wifi_event_sta_disconnected_t *event = (const wifi_event_sta_disconnected_t *)data;
         int reason = event != NULL ? event->reason : -1;
         improv_ble_on_sta_disconnected();
+        softap_on_sta_disconnected();
         if (s_net_count > 1) {
             on_disconnected_multi(reason);
             return;
@@ -542,6 +544,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             ESP_LOGW(TAG, "no known network in range (1 known); trying again in %d s",
                      s_retry_ms / 1000);
             improv_ble_window_start();
+            (void)ff_net_softap_window_start();
         }
         int delay_ms = s_retry_ms;
         s_retry_ms = s_retry_ms * 2 > WIFI_RETRY_MAX_MS ? WIFI_RETRY_MAX_MS : s_retry_ms * 2;
@@ -557,6 +560,7 @@ static void on_got_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
     const ip_event_got_ip_t *event = (const ip_event_got_ip_t *)data;
     retry_timer_disarm();
     improv_ble_on_got_ip();
+    softap_on_got_ip();
     if (s_net_count > 1) {
         dhcp_watchdog_disarm();
         int idx = s_order[s_try];
@@ -674,6 +678,7 @@ esp_err_t ff_net_wifi_set_offline_mode(bool offline)
         retry_timer_disarm();
         dhcp_watchdog_disarm();
         improv_ble_window_stop();
+        ff_net_softap_window_stop();
         s_scanning = false;
         s_have_ip = false;
         s_joined = -1;

@@ -42,11 +42,13 @@ pins it.
 useful answer to "is there firmware at this path?" from an unsigned caller is one
 uniform "no".
 
-**No database access at all.** A download must keep working while the database is
-degraded, and the signature already carries the authorization: membership in `artifacts`
-tells a signature-holder nothing it does not already know. A validly signed digest with
-no object behind it ends as the store's own 404 after the redirect. Do not "just check
-the table" here.
+**No database access when `MTLS_ARTIFACT_MODE=off` (default).** A download must keep
+working while the database is degraded, and the signature already carries the
+authorization: membership in `artifacts` tells a signature-holder nothing it does not
+already know. A validly signed digest with no object behind it ends as the store's own
+404 after the redirect. Only when `MTLS_ARTIFACT_MODE` is `optional` (with a presented
+client cert) or `required` (`S-3`) does this route query `device_certificates` — and
+only after the HMAC signature, `X-FF-MTLS-Proxy-Token`, and CA signature all pass.
 
 **`GET` only.** FastAPI adds no implicit `HEAD`, `esp_https_ota` sends none, and an
 unused branch on a public endpoint is surface for nothing.
@@ -61,11 +63,13 @@ logs record the full request line, so a valid signature is visible to whoever ca
 container logs for its lifetime (`docs/features/ota-deploy.md`).
 """
 
+import hmac
 import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from fleetforge.api.deps import ObjectStoreDep, SettingsDep
 from fleetforge.artifact_urls import (
@@ -74,9 +78,14 @@ from fleetforge.artifact_urls import (
     is_valid_digest,
     verify_artifact_url,
 )
+from fleetforge.clock import now_utc
+from fleetforge.config import Settings
+from fleetforge.db.base import get_sessionmaker
+from fleetforge.device_certs import is_client_cert_active, load_mtls_ca
 from fleetforge.storage.blobs import blob_key
 from fleetforge.storage.objectstore import ObjectStoreError
 from fleetforge.storage.urlcache import SignedUrlCache
+from fleetforge.tls_ca import ClientCertError, TlsConfigError, parse_and_verify_client_cert
 
 logger = logging.getLogger(__name__)
 
@@ -92,11 +101,79 @@ STORE_UNAVAILABLE = "the artifact store cannot be reached; try again shortly"
 NOT_CONFIGURED = "artifact downloads are not configured on this server"
 
 
+async def _enforce_artifact_mtls(request: Request, settings: Settings, sha256: str) -> None:
+    """Verify proxy-forwarded device mTLS headers when `MTLS_ARTIFACT_MODE != 'off'`."""
+    mode = settings.mtls_artifact_mode
+    if mode == "off":
+        return
+
+    proxy_secret = (settings.mtls_proxy_secret or "").strip()
+    if not proxy_secret:
+        logger.error("MTLS_ARTIFACT_MODE=%s requires MTLS_PROXY_SECRET", mode)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=NOT_CONFIGURED)
+    try:
+        ca = load_mtls_ca(settings, require_key=False)
+    except TlsConfigError as exc:
+        logger.error("MTLS_ARTIFACT_MODE=%s CA misconfigured: %s", mode, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=NOT_CONFIGURED
+        ) from None
+
+    presented = request.headers.get("x-ff-mtls-proxy-token", "")
+    if not hmac.compare_digest(presented.encode("utf-8"), proxy_secret.encode("utf-8")):
+        logger.warning("artifact %s refused: missing or invalid mTLS proxy token", sha256)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=REFUSED)
+
+    verify = request.headers.get("x-ssl-client-verify", "").strip()
+    raw_cert = request.headers.get("x-ssl-client-cert", "").strip()
+    if mode == "optional" and verify in {"", "NONE"} and not raw_cert:
+        return
+    if verify != "SUCCESS" or not raw_cert:
+        logger.info("artifact %s refused: client cert verify=%r", sha256, verify or "NONE")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=REFUSED)
+
+    now = now_utc()
+    try:
+        verified = parse_and_verify_client_cert(raw_cert_header=raw_cert, ca_cert=ca.cert, now=now)
+    except ClientCertError as exc:
+        logger.info("artifact %s refused: invalid client cert (%s)", sha256, exc)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=REFUSED) from None
+
+    # Resolved lazily (never as a FastAPI dependency) so `mode == 'off'` stays DB-free.
+    sm_factory = request.app.dependency_overrides.get(get_sessionmaker, get_sessionmaker)
+    try:
+        sessionmaker = sm_factory()
+        async with sessionmaker() as session:
+            active = await is_client_cert_active(
+                session,
+                device_id=verified.device_id,
+                serial_hex=verified.serial_hex,
+                fingerprint_sha256=verified.fingerprint_sha256,
+                now=now,
+            )
+    except (SQLAlchemyError, OSError):
+        logger.exception("artifact %s mTLS revocation lookup failed", sha256)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=STORE_UNAVAILABLE
+        ) from None
+
+    if not active:
+        logger.info(
+            "artifact %s refused: client cert %s for %s is inactive or revoked",
+            sha256,
+            verified.serial_hex,
+            verified.device_id,
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=REFUSED)
+
+
 async def _authorized_digest(
     sha256: str,
+    request: Request,
     settings: SettingsDep,
     exp: Annotated[str | None, Query(description="Unix seconds this link dies at")] = None,
     sig: Annotated[str | None, Query(description="base64url HMAC over the link")] = None,
+    proto: Annotated[str | None, Query(description="Optional transport scheme hint (http)")] = None,
 ) -> str:
     """The digest, once the URL has proven it may have it. Raises 404 / 503 / 403.
 
@@ -122,6 +199,11 @@ async def _authorized_digest(
         logger.info("artifact %s refused: %s", sha256, exc)
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=REFUSED) from None
 
+    if settings.mtls_artifact_mode == "required" and proto == "http":
+        logger.info("artifact %s refused: proto=http disallowed when mTLS is required", sha256)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=REFUSED)
+
+    await _enforce_artifact_mtls(request, settings, sha256)
     return sha256
 
 

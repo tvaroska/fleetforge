@@ -27,9 +27,15 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fleetforge.db.models import DEFAULT_PROJECT_ID, Device
+from fleetforge.device_certs import revoke_all_device_certificates
 from fleetforge.surface_store import purge_device_surfaces
 
 logger = logging.getLogger(__name__)
+
+
+class CrossProjectEnrollError(RuntimeError):
+    """Raised when a concurrent enrollment attempts to overwrite a live device in another project."""
+
 
 # Everything the freshly flashed agent is authoritative about. Overwritten on
 # re-enrollment: firmware genuinely changes a board's `power_class`, its partition
@@ -154,14 +160,25 @@ async def enroll_device(
             "updated_at": func.now(),
         }
     )
-    statement = statement.on_conflict_do_update(index_elements=[Device.device_id], set_=updates)
+    statement = statement.on_conflict_do_update(
+        index_elements=[Device.device_id],
+        set_=updates,
+        where=Device.decommissioned_at.is_not(None)
+        | (Device.project_id == statement.excluded.project_id),
+    )
 
     row = (
         await session.scalars(
             statement.returning(Device), execution_options={"populate_existing": True}
         )
-    ).one()
+    ).one_or_none()
+    if row is None:
+        raise CrossProjectEnrollError(device_id)
     await session.flush()
     if needs_surface_purge:
         await purge_device_surfaces(session, device_id)
+    # Always revoke prior certs (covers concurrent first-enroll conflict when existing was None).
+    await revoke_all_device_certificates(
+        session, device_id=device_id, reason="re_enrolled", now=enrolled_at
+    )
     return row

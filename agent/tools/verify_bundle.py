@@ -65,6 +65,17 @@ FORBIDDEN_RESOLVED_OPTIONS = [
 FORBIDDEN_RESOLVED = re.compile(
     r"^(" + "|".join(FORBIDDEN_RESOLVED_OPTIONS) + r")=y$", re.MULTILINE
 )
+SB2_ALLOWED_OPTIONS = {"CONFIG_SECURE_BOOT", "CONFIG_SECURE_BOOT_V2_ENABLED"}
+SB2_FORBIDDEN_OPTIONS = [
+    opt for opt in FORBIDDEN_RESOLVED_OPTIONS if opt not in SB2_ALLOWED_OPTIONS
+] + ["CONFIG_SECURE_BOOT_INSECURE", "CONFIG_SECURE_BOOT_V2_FORCE_ENABLE_ECDSA"]
+SB2_FORBIDDEN_RESOLVED = re.compile(r"^(" + "|".join(SB2_FORBIDDEN_OPTIONS) + r")=y$", re.MULTILINE)
+SB2_REQUIRED_RESOLVED = (
+    "CONFIG_SECURE_BOOT=y",
+    "CONFIG_SECURE_BOOT_V2_ENABLED=y",
+    "CONFIG_PARTITION_TABLE_OFFSET=0x10000",
+    "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y",
+)
 
 # Default development public key fragments from ff_ota.c (R6-SEC-1 / R6-SEC-2). Production
 # bundles verified with `--production` must replace BOTH slots of the default dev key ring
@@ -134,14 +145,76 @@ def _verify_build_identity(manifest: dict[str, Any], resolved_bytes: bytes) -> N
     print(f"  build_digest  {actual_digest}  (recomputed, matches)")
 
 
-def _verify_sdkconfig(resolved: str) -> None:
+SB2_SECTOR_BYTES = 4096
+SB2_PARTITION_TABLE_OFFSET = 0x10000
+
+
+def sb2_signed_size(unsigned_size: int) -> int:
+    """Return the padded size after `espsecure.py sign_data --version 2` appends a 4 KB sector."""
+    padded = ((unsigned_size + SB2_SECTOR_BYTES - 1) // SB2_SECTOR_BYTES) * SB2_SECTOR_BYTES
+    return padded + SB2_SECTOR_BYTES
+
+
+def _verify_secure_boot_manifest(manifest: dict[str, Any], *, allow_secure_boot_v2: bool) -> None:
+    is_sb2 = manifest.get("secure_boot_v2") is True
+    if not allow_secure_boot_v2:
+        if is_sb2:
+            raise BundleError("manifest enables secure_boot_v2 without --allow-secure-boot-v2")
+        return
+    if not is_sb2:
+        raise BundleError("Secure Boot v2 bundle must declare secure_boot_v2: true in manifest")
+    if manifest.get("partition_layout") == "ab-4m-v1":
+        raise BundleError("Secure Boot v2 bundle must not masquerade as partition_layout ab-4m-v1")
+    bootloader = next((p for p in manifest["parts"] if p["name"] == "bootloader"), None)
+    if bootloader is None:
+        raise BundleError("Secure Boot v2 bundle is missing a bootloader part")
+    signed_bl_end = int(bootloader["offset"]) + sb2_signed_size(int(bootloader["size"]))
+    if signed_bl_end > SB2_PARTITION_TABLE_OFFSET:
+        raise BundleError(
+            f"Secure Boot v2 signed bootloader ends at 0x{signed_bl_end:x}, overlapping "
+            f"partition table offset 0x{SB2_PARTITION_TABLE_OFFSET:x}"
+        )
+    app = next((p for p in manifest["parts"] if p["name"] == "app"), None)
+    if app is not None and sb2_signed_size(int(app["size"])) > int(manifest["ota_slot_size"]):
+        raise BundleError(
+            f"Secure Boot v2 signed app.bin ({sb2_signed_size(int(app['size']))} B) exceeds "
+            f"OTA slot size {manifest['ota_slot_size']} B"
+        )
+    config = manifest.get("config_partition")
+    if manifest.get("partition_layout") == "ab-4m-sb2-v1" and isinstance(config, dict):
+        if int(config.get("offset", -1)) != 0x1A000:
+            raise BundleError(
+                f"ab-4m-sb2-v1 config_partition offset must be 0x1a000, got {config.get('offset')!r}"
+            )
+
+
+def _verify_sdkconfig(
+    resolved: str, *, allow_secure_boot_v2: bool = False, target: str = ""
+) -> None:
     resolved_lines = resolved.splitlines()
     for option in REQUIRED_RESOLVED:
         if option not in resolved_lines:
             raise BundleError(f"the BUILT config does not carry {option}")
-    burned = FORBIDDEN_RESOLVED.findall(resolved)
+    if not allow_secure_boot_v2:
+        burned = FORBIDDEN_RESOLVED.findall(resolved)
+        if burned:
+            raise BundleError(f"the BUILT config enables an irreversible eFuse option: {burned}")
+        return
+    burned = SB2_FORBIDDEN_RESOLVED.findall(resolved)
     if burned:
-        raise BundleError(f"the BUILT config enables an irreversible eFuse option: {burned}")
+        raise BundleError(f"the BUILT config enables a forbidden eFuse option: {burned}")
+    for option in SB2_REQUIRED_RESOLVED:
+        if option not in resolved_lines:
+            raise BundleError(f"Secure Boot v2 bundle is missing {option} in sdkconfig.resolved")
+    if target == "esp32" and "CONFIG_ESP32_REV_MIN_3=y" not in resolved_lines:
+        raise BundleError(
+            "classic esp32 Secure Boot v2 bundle requires CONFIG_ESP32_REV_MIN_3=y (ECO3)"
+        )
+    if "CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=y" in resolved_lines:
+        raise BundleError(
+            "Secure Boot v2 bundle must disable CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES "
+            "(external signing only)"
+        )
 
 
 def _verify_signing_keys(
@@ -163,11 +236,9 @@ def _verify_signing_keys(
         return
     if not production:
         return
-    if "# CONFIG_FF_OTA_REQUIRE_SIGNATURE is not set" in resolved or (
-        "CONFIG_FF_OTA_REQUIRE_SIGNATURE=n" in resolved.splitlines()
-    ):
+    if "CONFIG_FF_OTA_REQUIRE_SIGNATURE=y" not in resolved.splitlines():
         raise BundleError(
-            "production bundle disables CONFIG_FF_OTA_REQUIRE_SIGNATURE in sdkconfig.resolved"
+            "production bundle must enable CONFIG_FF_OTA_REQUIRE_SIGNATURE=y in sdkconfig.resolved"
         )
     pem_blocks = set(
         re.findall(
@@ -183,25 +254,41 @@ def _verify_signing_keys(
     print(f"  signing key:  {len(pem_blocks)} distinct release P-256 PEM keys verified")
 
 
-def verify(bundle_dir: Path, *, production: bool = False) -> dict[str, Any]:
+def verify(
+    bundle_dir: Path,
+    *,
+    production: bool = False,
+    allow_secure_boot_v2: bool = False,
+) -> dict[str, Any]:
     manifest_path = bundle_dir / "manifest.json"
     if not manifest_path.is_file():
         raise BundleError(f"no manifest in {bundle_dir} — run: just agent-build <target>")
     manifest: dict[str, Any] = json.loads(manifest_path.read_text())
 
+    _verify_secure_boot_manifest(manifest, allow_secure_boot_v2=allow_secure_boot_v2)
     app = _verify_parts(bundle_dir, manifest)
     resolved_bytes = (bundle_dir / "sdkconfig.resolved").read_bytes()
     _verify_build_identity(manifest, resolved_bytes)
     resolved = resolved_bytes.decode()
-    _verify_sdkconfig(resolved)
+    _verify_sdkconfig(
+        resolved,
+        allow_secure_boot_v2=allow_secure_boot_v2,
+        target=str(manifest.get("target") or ""),
+    )
     app_bytes = (bundle_dir / app["path"]).read_bytes()
-    _verify_signing_keys(app_bytes, resolved_bytes, resolved, production=production)
+    _verify_signing_keys(
+        app_bytes,
+        resolved_bytes,
+        resolved,
+        production=production or allow_secure_boot_v2,
+    )
 
+    posture = "Secure Boot v2 opt-in" if allow_secure_boot_v2 else "no eFuse burns"
     print(
         f"  {manifest['target']} / {manifest['chip_family']}"
         f" · agent {manifest['agent_version']} · idf {manifest['idf_version']}"
         f" · {manifest['partition_layout']} · slot {manifest['ota_slot_size']} B"
-        f" · rollback enabled, no eFuse burns"
+        f" · rollback enabled, {posture}"
     )
     return manifest
 
@@ -214,9 +301,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Reject bundles that embed the default development OTA signing key.",
     )
+    parser.add_argument(
+        "--allow-secure-boot-v2",
+        action="store_true",
+        help="Verify an opt-in Secure Boot v2 bundle (ab-4m-sb2-v1) with production keys.",
+    )
     args = parser.parse_args(argv)
     try:
-        verify(args.bundle_dir, production=args.production)
+        verify(
+            args.bundle_dir,
+            production=args.production,
+            allow_secure_boot_v2=args.allow_secure_boot_v2,
+        )
     except (BundleError, BuildError, KeyError, OSError, ValueError) as exc:
         print(f"verify_bundle: {exc}", file=sys.stderr)
         return 1
