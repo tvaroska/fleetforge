@@ -1,0 +1,12 @@
+# Operator-adoptable 8 MiB flash partition table — layout id "ab-8m-ui-v1" (UI-6).
+# Adopt via POST /v1/partition-profiles (not part of server BUILTIN_LAYOUTS).
+# ota_0 / ota_1 are 3 MiB each (3,145,728 B <= MAX_PROFILE_SLOT_SIZE = 4 MiB), 64 KB aligned.
+# storage (littlefs subtype 0x83) provides 1.875 MiB for offline MicroSurface snapshots.
+# Name,     Type, SubType,  Offset,   Size,     Flags
+nvs,        data, nvs,      0x9000,   0x6000,
+otadata,    data, ota,      0xF000,   0x2000,
+phy_init,   data, phy,      0x11000,  0x1000,
+ff_cfg,     data, 0x40,     0x12000,  0x1000,
+ota_0,      app,  ota_0,    0x20000,  0x300000,
+ota_1,      app,  ota_1,    0x320000, 0x300000,
+storage,    data, littlefs, 0x620000, 0x1E0000,

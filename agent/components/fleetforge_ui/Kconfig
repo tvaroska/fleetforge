@@ -1,0 +1,67 @@
+menu "Fleetforge MicroSurface UI"
+
+    config MS_ENABLE_LVGL
+        bool "Enable LVGL 9 display adapter (e-ink or LCD)"
+        default n
+        help
+            Compile the LVGL 9 MicroSurface v1 display adapter. Keep disabled
+            for pure C11 parser/client builds without an LVGL dependency.
+
+    config MS_TARGET_LCD
+        bool "Target color touch LCD (8 MB PSRAM, lv_chart)"
+        default n
+        depends on MS_ENABLE_LVGL
+        help
+            When enabled, compiles the RGB565/color LCD adapter using lv_chart
+            for metric sparklines and disables monochrome SSD1677 I1 e-ink and
+            rotary lv_group bindings.
+
+    config MS_DISPLAY_WIDTH
+        int "Display horizontal resolution (px)"
+        default 800
+        range 128 1920
+
+    config MS_DISPLAY_HEIGHT
+        int "Display vertical resolution (px)"
+        default 480
+        range 64 1200
+
+    config MS_FIXED_WAKE_S
+        int "Fixed sleepy wake interval (seconds)"
+        default 7200
+        range 60 86400
+        help
+            Sleepy power-class wake interval passed to ff_set_power_class()
+            immediately after fleetforge_start().
+
+    config MS_ENABLE_ESP_HTTP
+        bool "Enable ESP-IDF esp_http_client transport adapter"
+        default y
+        help
+            Compile ms_esp_http_transport() backed by esp_http_client and the
+            ESP-IDF certificate bundle.
+
+    config MS_OFFLINE_CACHE_LITTLEFS
+        bool "Enable LittleFS offline snapshot cache (>=8 MB Flash)"
+        default n
+        help
+            Enable esp_vfs_littlefs mount helpers for caching the last valid
+            MicroSurface snapshot across offline wakes on >=8 MB Flash boards.
+
+    config MS_FONT_LATIN_EXT
+        bool "Enable Latin-Extended Montserrat font profile (>=8 MB Flash)"
+        default n
+        depends on MS_ENABLE_LVGL
+        help
+            Use the Latin-Extended Montserrat body font hook when available,
+            falling back cleanly to built-in lv_font_montserrat_20.
+
+    config MS_FAULT_INJECT_MODE
+        int "QEMU UI fault-injection mode (0=off, 1=payload, 2=stale, 3=render)"
+        default 0
+        range 0 3
+        help
+            Development/QEMU gate option for UI-9 self-test fault isolation:
+            0=disabled, 1=malformed payload, 2=offline stale hold, 3=render fault.
+
+endmenu

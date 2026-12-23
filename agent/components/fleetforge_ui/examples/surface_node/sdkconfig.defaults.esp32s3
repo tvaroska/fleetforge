@@ -1,0 +1,1 @@
+# Hardware-only esp32s3 defaults (e-ink panel / PSRAM knobs live in profiles/sdkconfig.*).
