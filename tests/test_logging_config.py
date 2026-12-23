@@ -13,16 +13,30 @@ import pytest
 from fleetforge.api import main as api_main
 from fleetforge.ingestor import main as ingestor_main
 
+_ISOLATED_LOGGERS = ("httpx", "httpcore", "fleetforge", "fleetforge.test_json_logging")
+
 
 @pytest.fixture
 def restore_logging() -> Iterator[None]:
     root = logging.getLogger()
     prev_handlers = list(root.handlers)
     prev_level = root.level
-    prev_httpx = logging.getLogger("httpx").level
-    prev_httpcore = logging.getLogger("httpcore").level
+    prev_state = {
+        name: (
+            logging.getLogger(name).level,
+            logging.getLogger(name).disabled,
+            logging.getLogger(name).propagate,
+        )
+        for name in _ISOLATED_LOGGERS
+    }
     # Detach before yielding so basicConfig(force=True) does not close pytest's handlers.
     root.handlers = []
+    # alembic/env.py runs fileConfig() with disable_existing_loggers=True on the session
+    # engine fixture, silencing already-imported httpx/httpcore loggers in the same worker.
+    for name in _ISOLATED_LOGGERS:
+        logger = logging.getLogger(name)
+        logger.disabled = False
+        logger.propagate = True
     try:
         yield
     finally:
@@ -30,8 +44,11 @@ def restore_logging() -> Iterator[None]:
             handler.close()
         root.handlers = prev_handlers
         root.setLevel(prev_level)
-        logging.getLogger("httpx").setLevel(prev_httpx)
-        logging.getLogger("httpcore").setLevel(prev_httpcore)
+        for name, (level, disabled, propagate) in prev_state.items():
+            logger = logging.getLogger(name)
+            logger.setLevel(level)
+            logger.disabled = disabled
+            logger.propagate = propagate
 
 
 def _emit_sample_records() -> None:

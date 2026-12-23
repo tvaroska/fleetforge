@@ -836,7 +836,7 @@ async def test_device_enrolled_is_emitted_on_ff_events(
 
 
 async def test_enroll_rejects_cross_project_decommissioned_and_self_parent_and_rate_limits_atomically(
-    enroll_app: FastAPI, engine: AsyncEngine
+    enroll_app: FastAPI, engine: AsyncEngine, clean_tables: None
 ) -> None:
     """FC-7 & FC-8: invalid parent_device_id returns 400 UNKNOWN_PARENT; concurrent bursts respect rate limit."""
     admin = await login_admin(enroll_app)
