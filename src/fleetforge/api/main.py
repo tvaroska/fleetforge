@@ -63,6 +63,7 @@ from fleetforge.buildinfo import build_info
 from fleetforge.config import Settings, get_settings
 from fleetforge.db.base import get_sessionmaker
 from fleetforge.firmware import DEFAULT_INDEX_KEY, CatalogCache
+from fleetforge.logging_config import configure_logging as configure_logging
 from fleetforge.storage import SignedUrlCache
 from fleetforge.storage.factory import object_store_configured
 from fleetforge.surfaces import surface_memory_budget_gap
@@ -115,16 +116,6 @@ class _AppStateKnobs:
     agent_index_key: str = DEFAULT_INDEX_KEY
     signed_url_ttl_s: int = 1800
     artifact_url_refresh_margin_s: int = 300
-
-
-def configure_logging(level: int = logging.INFO) -> None:
-    """Send uvicorn's and the app's logs to stdout in one JSON line-per-event shape."""
-    logging.basicConfig(
-        level=level,
-        format='{"ts":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}',
-        datefmt="%Y-%m-%dT%H:%M:%S%z",
-        force=True,
-    )
 
 
 def _settings_or_none() -> Settings | None:

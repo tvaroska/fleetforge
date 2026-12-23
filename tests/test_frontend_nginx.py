@@ -207,3 +207,29 @@ def test_docker_tls_and_mtls_nginx_dropins() -> None:
     assert 'proxy_set_header X-SSL-Client-S-DN "";' in mtls_dl
     assert "include /etc/nginx/certs/mtls-proxy-token.conf;" in mtls_dl
     assert "X-FF-MTLS-Proxy-Token" not in mtls_dl
+
+
+def test_artifact_upload_keeps_buffering_and_suppresses_temp_file_warn() -> None:
+    """F-2026-12-23-003: keep buffering on /v1/artifact and suppress only [warn] noise."""
+    repo_root = Path(__file__).resolve().parent.parent
+    assert "error_log /var/log/nginx/error.log warn;" in CONF
+    configs = (
+        ("frontend/nginx.conf", CONF),
+        (
+            "docker/tls/nginx-tls.conf",
+            (repo_root / "docker" / "tls" / "nginx-tls.conf").read_text(encoding="utf-8"),
+        ),
+        (
+            "docker/tls/nginx-mtls.conf",
+            (repo_root / "docker" / "tls" / "nginx-mtls.conf").read_text(encoding="utf-8"),
+        ),
+    )
+    for label, text in configs:
+        block = _block_in(text, "location = /v1/artifact {")
+        directives = "\n".join(
+            line for line in block.splitlines() if not line.lstrip().startswith("#")
+        )
+        assert "proxy_http_version 1.1;" in directives, label
+        assert "error_log /var/log/nginx/error.log error;" in directives, label
+        assert "proxy_request_buffering off;" not in directives, label
+        assert "client_body_buffer_size" not in directives, label

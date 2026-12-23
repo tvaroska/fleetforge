@@ -47,6 +47,7 @@ from fleetforge.ingest.protocol import (
 )
 from fleetforge.ingest.rate_budget import DeviceIngestRateLimiter
 from fleetforge.ingestor.metrics_server import start_metrics_server
+from fleetforge.logging_config import configure_logging
 from fleetforge.metrics import IngestorMetrics
 from fleetforge.storage.factory import create_object_store, object_store_configured
 from fleetforge.storage.objectstore import ObjectStore
@@ -514,12 +515,7 @@ async def retention_loop(
 
 async def main() -> None:
     """Entrypoint: log readiness, wire SIGTERM/SIGINT to a clean shutdown, then run."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format='{"ts":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}',
-        datefmt="%Y-%m-%dT%H:%M:%S%z",
-        force=True,
-    )
+    configure_logging(logging.INFO)
     settings = get_settings()
     sessionmaker = get_sessionmaker()
     readiness = log_ingestor_readiness(settings)
