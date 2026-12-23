@@ -913,6 +913,7 @@ def test_surface_node_sleepy_lock_and_fault_isolation_invariants() -> None:
     """UI-5/UI-9: verify surface_node locks sleepy class immediately and isolates UI faults."""
     main_c = (SURFACE_NODE_DIR / "main" / "main.c").read_text(encoding="utf-8")
     panel_c = (SURFACE_NODE_DIR / "main" / "panel_stub.c").read_text(encoding="utf-8")
+    ws_c = (SURFACE_NODE_DIR / "main" / "panel_waveshare_397.c").read_text(encoding="utf-8")
 
     app_main = main_c[main_c.index("void app_main(void)") :]
     assert app_main.index("fleetforge_start();") < app_main.index(
@@ -929,11 +930,20 @@ def test_surface_node_sleepy_lock_and_fault_isolation_invariants() -> None:
     for forbidden in ("ESP_ERROR_CHECK", "abort("):
         assert forbidden not in main_c
         assert forbidden not in panel_c
+        assert forbidden not in ws_c
     # Full-frame 800x480 I1 buffer (48,008 B) must be allocated lazily on epd_init and freed
     # on power_down so classic ESP32 dram0_0_seg does not overflow (escape_cause: env_parity).
     assert "s_lvgl_buf[" not in panel_c
     assert "heap_caps_aligned_calloc(" in panel_c
     assert "heap_caps_free(s_lvgl_buf)" in panel_c
+    assert "s_lvgl_buf[" not in ws_c
+    assert "heap_caps_aligned_calloc(" in ws_c
+    assert "heap_caps_free(s_lvgl_buf)" in ws_c
+    assert "GPIO_PULLUP_DISABLE" in ws_c
+    assert "esp_deep_sleep_start();" in ws_c
+    assert "esp_sleep_enable_ext1_wakeup_io(" in ws_c
+    assert "esp_sleep_enable_timer_wakeup(" in ws_c
+    assert "0x10u" not in ws_c  # never write AXP2101 shutdown register 0x10
 
     assert (SURFACE_NODE_DIR / "partitions.csv").read_bytes() == (
         REPO_ROOT / "agent" / "partitions.csv"
@@ -983,6 +993,7 @@ def test_8mb_profile_partition_geometry_and_sdkconfig_posture() -> None:
         PROFILES_DIR / "sdkconfig.eink-4m",
         PROFILES_DIR / "sdkconfig.eink-8m-offline",
         PROFILES_DIR / "sdkconfig.lcd-8m",
+        PROFILES_DIR / "sdkconfig.waveshare-397-bench",
         SURFACE_NODE_DIR / "sdkconfig.defaults",
     ):
         lines = {

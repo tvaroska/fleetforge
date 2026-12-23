@@ -1,0 +1,23 @@
+menu "Fleetforge Surface Node Board"
+
+    config SURFACE_NODE_BOARD_WAVESHARE_397
+        bool "Waveshare ESP32-S3-ePaper-3.97 hardware panel and AXP2101 PMIC"
+        default n
+        depends on MS_ENABLE_LVGL && !MS_TARGET_LCD
+        help
+            Bind the MicroSurface panel Port to the Waveshare ESP32-S3-ePaper-3.97
+            SSD1677 800x480 e-paper panel (SPI3) and AXP2101 PMIC (I2C0) instead
+            of the in-memory QEMU stub.
+
+    config SURFACE_NODE_DEEP_SLEEP_ENABLE
+        bool "Enter ESP32 deep sleep (timer + ext1) after wake cycle when off USB"
+        default y if SURFACE_NODE_BOARD_WAVESHARE_397
+        default n
+        help
+            After reporting the self-test verdict and waiting for
+            ff_is_ready_for_sleep(), enter ESP32 deep sleep with timer wake
+            (CONFIG_MS_FIXED_WAKE_S) and ext1 rotary button wake (GPIO 4/5/6).
+            On USB power (VBUS present), stay awake for MQTT/OTA responsiveness
+            and poll on refresh_s; unplugging USB restarts into battery sleep.
+
+endmenu

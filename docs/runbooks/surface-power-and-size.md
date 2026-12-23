@@ -31,6 +31,10 @@ docker run --rm -v "$PWD:/work" -w "/work/$SURF_DIR" "$IDF_IMG" \
 # 4. QEMU esp32 fault-injection build (UI-9: mode 1=payload, 2=stale, 3=render)
 docker run --rm -v "$PWD:/work" -w "/work/$SURF_DIR" "$IDF_IMG" \
   bash -lc 'rm -rf build sdkconfig && printf "CONFIG_MS_FAULT_INJECT_MODE=3\n" > /tmp/fi.cfg && idf.py -DIDF_TARGET=esp32 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32;/tmp/fi.cfg" build size'
+
+# 5. Waveshare ESP32-S3-ePaper-3.97 reversible OTA bench build (UI-6-hw / UI-9-hw)
+docker run --rm -v "$PWD:/work" -w "/work/$SURF_DIR" "$IDF_IMG" \
+  bash -lc 'rm -rf build sdkconfig && idf.py -DIDF_TARGET=esp32s3 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32s3;../../profiles/sdkconfig.waveshare-397-bench" build size'
 ```
 
 ### Measured Size & `ota_0` Headroom
@@ -41,6 +45,7 @@ with `lvgl/lvgl` `9.6.1` (`CONFIG_LV_MEM_SIZE=65536`) and `joltwallet/littlefs` 
 | Profile | Target | Layout | `app.bin` Size (B) | `ota_0` Slot (B) | Free Headroom (B) | Static Internal DRAM/DIRAM Free (B) | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `sdkconfig.eink-4m` | `esp32s3` | `ab-4m-v1` | `1,346,848` | `1,966,080` | `619,232` (`31.5%`) | `138,169` / `341,760` (`DIRAM`) | `PASS` (`>= 204,800 B`) |
+| `sdkconfig.waveshare-397-bench` | `esp32s3` | `ab-4m-v1` | `1,434,928` | `1,966,080` | `531,152` (`27.0%`) | `125,281` / `341,760` (`DIRAM`) | `PASS` (`>= 204,800 B`) |
 | `sdkconfig.eink-8m-offline` | `esp32s3` | `ab-8m-ui-v1` | `1,381,008` | `3,145,728` | `1,764,720` (`56.1%`) | `138,025` / `341,760` (`DIRAM`) | `PASS` |
 | `sdkconfig.lcd-8m` | `esp32s3` | `ab-8m-ui-v1` | `1,392,016` | `3,145,728` | `1,753,712` (`55.7%`) | `107,269` / `341,760` (`DIRAM`) | `PASS` |
 | `surface_node` QEMU (`esp32`, mode 3) | `esp32` | `ab-4m-v1` | `1,368,272` | `1,966,080` | `597,808` (`30.4%`) | `46,032` / `180,736` (`DRAM`) | `PASS` (modes 1/2: `1,368,208` / `1,368,128` B) |
