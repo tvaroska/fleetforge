@@ -42,6 +42,29 @@ if(FF_OTA_SIGNING_PUBKEY_PRIMARY_FILE OR FF_OTA_SIGNING_PUBKEY_SECONDARY_FILE)
     set(_ff_use_embedded_pubkeys TRUE)
 endif()
 
+set(_ff_priv_reqs esp_eth
+                  esp_hw_support
+                  esp_netif
+                  esp-tls
+                  esp_http_client
+                  esp_http_server
+                  esp_https_ota
+                  esp_partition
+                  spi_flash
+                  app_update
+                  bootloader_support
+                  mqtt
+                  json
+                  nvs_flash
+                  mbedtls
+                  esptool_py)
+if(NOT IDF_TARGET STREQUAL "esp32h2")
+    list(APPEND _ff_priv_reqs esp_wifi)
+endif()
+if(IDF_TARGET STREQUAL "esp32c6" OR IDF_TARGET STREQUAL "esp32h2")
+    list(APPEND _ff_priv_reqs openthread vfs)
+endif()
+
 idf_component_register(SRCS "src/ff_cfg.c"
                             "src/ff_delta.c"
                             "src/ff_enroll.c"
@@ -57,10 +80,12 @@ idf_component_register(SRCS "src/ff_cfg.c"
                             "src/ff_net_openeth.c"
                             "src/ff_net_softap.c"
                             "src/ff_net_softap_http.c"
+                            "src/ff_net_thread.c"
                             "src/ff_net_wifi.c"
                             "src/ff_net_wifi_improv.c"
                             "src/ff_ota.c"
                             "src/ff_ota_cargo.c"
+                            "src/ff_ota_delta.c"
                             "src/ff_ota_verify.c"
                             "src/ff_progress.c"
                             "src/ff_safe_mode.c"
@@ -75,22 +100,7 @@ idf_component_register(SRCS "src/ff_cfg.c"
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "src"
                        EMBED_TXTFILES ${_ff_embed_txtfiles}
-                       PRIV_REQUIRES esp_eth
-                                     esp_hw_support
-                                     esp_netif
-                                     esp_wifi
-                                     esp-tls
-                                     esp_http_client
-                                     esp_http_server
-                                     esp_https_ota
-                                     esp_partition
-                                     spi_flash
-                                     app_update
-                                     mqtt
-                                     json
-                                     nvs_flash
-                                     mbedtls
-                                     esptool_py)
+                       PRIV_REQUIRES ${_ff_priv_reqs})
 
 # -Werror on THIS component only. IDF's own components are built with the upstream's
 # warning posture and adding -Werror globally would fail the build on third-party code

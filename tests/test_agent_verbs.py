@@ -461,6 +461,7 @@ class TestFfOta:
         assert c_call_sites_in_family("ff_ota", "esp_ota_set_boot_partition") == [
             "ff_ota_dock_stage",
             "restore_boot_partition",
+            "try_delta_ota",
         ]
         assert "bool restore_boot_partition(const char *why)" in ota
         assert c_call_sites_in_family("ff_ota", "restore_boot_partition") == [
@@ -468,6 +469,7 @@ class TestFfOta:
             "ff_ota_dock_stage",
             "ota_task",
             "ota_task",
+            "try_delta_ota",
         ]
         assert '"boot partition put back to %s: %s"' in ota
 

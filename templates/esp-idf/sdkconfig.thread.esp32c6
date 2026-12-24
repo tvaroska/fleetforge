@@ -1,0 +1,4 @@
+# ESP32-C6 Thread 802.15.4 target overlay (`V3-2`).
+# Keeps Wi-Fi compiled in as an optional fallback unless disabled by the application.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_80=y
+CONFIG_OPENTHREAD_LOG_LEVEL_WARN=y

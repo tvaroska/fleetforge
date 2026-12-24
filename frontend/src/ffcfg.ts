@@ -59,12 +59,13 @@ export const KEY_ORDER = [
   'wake_s',
   'nets',
   'ca',
+  'thread_dataset',
 ] as const
 
 /** The two the firmware cannot invent a default for: nowhere to enroll, nowhere to connect. */
 export const REQUIRED_KEYS = ['api_base', 'mqtt_uri'] as const
 
-export const LINKS = ['wifi', 'ethernet'] as const
+export const LINKS = ['wifi', 'ethernet', 'thread'] as const
 export const POWER_CLASSES = ['always_on', 'sleepy'] as const
 
 // Known-network limits, retyped from `agent/main/ff_cfg.h` (`FF_CFG_MAX_NETS`, and
@@ -77,6 +78,7 @@ export const MAX_URI_BYTES = 159
 export const MAX_TOKEN_BYTES = 127
 export const MAX_NTP_BYTES = 63
 export const MAX_CA_PEM_BYTES = 1023
+export const MAX_THREAD_DATASET_HEX = 508
 export const MAX_HB_S = 86400
 
 /** The first agent that reads `nets`. Older agents join network 1 only. */
@@ -123,6 +125,8 @@ export type FlashConfigInput = {
   nets?: FlashNetworkInput[]
   /** Optional local-CA PEM root certificate (S-4, <= MAX_CA_PEM_BYTES). */
   ca?: string
+  /** Optional OpenThread active dataset TLV hex (V3-2, <= MAX_THREAD_DATASET_HEX). */
+  threadDataset?: string
 }
 
 /** A blank-tolerant integer parse. `field` names the *key*, never the value. */
@@ -167,6 +171,12 @@ export function buildFfCfgFields(input: FlashConfigInput): FfCfgFields {
     const normalizedCa = input.ca.replace(/\r\n?/g, '\n').trim()
     if (normalizedCa !== '') {
       fields.ca = `${normalizedCa}\n`
+    }
+  }
+  if (input.threadDataset !== undefined) {
+    const normalizedDs = input.threadDataset.trim().toLowerCase()
+    if (normalizedDs !== '') {
+      fields.thread_dataset = normalizedDs
     }
   }
   return fields
@@ -326,6 +336,20 @@ export function validateFfCfg(fields: FfCfgFields): void {
     }
   }
   validateCa(fields)
+  const ds: unknown = fields.thread_dataset
+  if (ds !== undefined && ds !== null) {
+    if (
+      typeof ds !== 'string' ||
+      ds.length === 0 ||
+      ds.length > MAX_THREAD_DATASET_HEX ||
+      ds.length % 2 !== 0 ||
+      !/^[0-9a-fA-F]+$/.test(ds)
+    ) {
+      throw new FfCfgError(
+        `thread_dataset must be even-length hex of at most ${MAX_THREAD_DATASET_HEX} chars`,
+      )
+    }
+  }
 }
 
 // CRC-32/IEEE: reflected, polynomial 0xEDB88320, init and xorout 0xFFFFFFFF. Exactly what

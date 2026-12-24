@@ -45,6 +45,22 @@ void ff_net_report_got_ip(esp_netif_t *netif)
     }
 }
 
+void ff_net_report_got_ip6(esp_netif_t *netif)
+{
+    const char *what = ff_cfg_link_name(s_link);
+    esp_ip6_addr_t ip6;
+    if (netif != NULL && esp_netif_get_ip6_global(netif, &ip6) == ESP_OK) {
+        ESP_LOGI(TAG, "%s link up, ipv6 " IPV6STR, what, IPV62STR(ip6));
+    } else if (netif != NULL && esp_netif_get_ip6_linklocal(netif, &ip6) == ESP_OK) {
+        ESP_LOGI(TAG, "%s link up, ipv6 " IPV6STR, what, IPV62STR(ip6));
+    } else {
+        ESP_LOGI(TAG, "%s link up (ipv6 ready)", what);
+    }
+    if (s_events != NULL) {
+        xEventGroupSetBits(s_events, FF_NET_GOT_IP_BIT);
+    }
+}
+
 esp_err_t ff_net_bring_up(const ff_cfg_t *cfg, TickType_t timeout)
 {
     if (!s_started) {
@@ -64,6 +80,9 @@ esp_err_t ff_net_bring_up(const ff_cfg_t *cfg, TickType_t timeout)
         switch (cfg->link) {
         case FF_LINK_ETHERNET:
             err = ff_net_openeth_start(cfg);
+            break;
+        case FF_LINK_THREAD:
+            err = ff_net_thread_start(cfg);
             break;
         case FF_LINK_WIFI:
         default:
@@ -98,6 +117,9 @@ esp_err_t ff_set_offline_mode(bool offline)
 {
     s_offline_mode = offline;
     ff_mqtt_set_offline_mode(offline);
+    if (s_link == FF_LINK_THREAD) {
+        return ff_net_thread_set_offline_mode(offline);
+    }
     return ff_net_wifi_set_offline_mode(offline);
 }
 
@@ -108,6 +130,9 @@ bool ff_is_offline_mode(void)
 
 bool ff_net_rssi(int *out_dbm)
 {
+    if (s_link == FF_LINK_THREAD) {
+        return ff_net_thread_rssi(out_dbm);
+    }
     if (s_link != FF_LINK_WIFI) {
         return false; /* Ethernet has no radio; up/hb reports null. */
     }

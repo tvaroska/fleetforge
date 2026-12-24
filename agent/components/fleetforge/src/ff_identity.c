@@ -634,6 +634,9 @@ static cJSON *announce_object(const ff_cfg_t *cfg)
     if (ff_ota_requires_signature()) {
         cJSON_AddItemToArray(capabilities, cJSON_CreateString("sig"));
     }
+    if (ff_ota_supports_delta()) {
+        cJSON_AddItemToArray(capabilities, cJSON_CreateString("delta"));
+    }
     for (size_t i = 0; i < s_cargo_count; i++) {
         cJSON_AddItemToArray(capabilities, cJSON_CreateString(s_cargo_slots[i].type));
     }

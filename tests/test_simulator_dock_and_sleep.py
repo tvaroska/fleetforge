@@ -742,8 +742,8 @@ def test_the_simulated_board_announces_no_capability_the_firmware_lacks() -> Non
         "selftest",
         "safe_window",
         "sig",
+        "delta",
     } <= firmware_caps
-    assert "delta" not in firmware_caps
     assert "edge_relay" not in firmware_caps
 
     default_identity = sim_device.DeviceIdentity(device_id=SIM_ID, fw_version="0.7.0")
@@ -751,8 +751,10 @@ def test_the_simulated_board_announces_no_capability_the_firmware_lacks() -> Non
     assert announced <= firmware_caps, (
         f"simulated board announces capabilities missing from firmware: {sorted(announced - firmware_caps)}"
     )
-    assert "delta" not in announced
-    assert "edge_relay" not in announced
+    default_agent_caps = set(sim_device.DEFAULT_AGENT_CAPABILITIES)
+    assert default_agent_caps <= firmware_caps
+    assert "delta" in default_agent_caps
+    assert "edge_relay" not in default_agent_caps
 
 
 def test_stage_runner_derives_require_signature_from_sig_capability() -> None:

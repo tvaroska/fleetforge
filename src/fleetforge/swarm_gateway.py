@@ -16,9 +16,10 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from fleetforge.broker import BrokerProvisioner
 from fleetforge.clock import now_utc
 from fleetforge.config import Settings
 from fleetforge.db.models import ArtifactDelta, Device, GatewayRelayState
@@ -173,3 +174,28 @@ async def build_stage_urls_and_delta(
         "size": delta_row.patch_size_bytes,
         "format": delta_row.format,
     }
+
+
+async def detach_device_swarm_links(session: AsyncSession, device: Device) -> None:
+    """Clear `device`'s parent link, detach any attached children, and drop its relay row."""
+    device.parent_device_id = None
+    await session.execute(
+        update(Device)
+        .where(Device.parent_device_id == device.device_id)
+        .values(parent_device_id=None)
+    )
+    await session.execute(
+        delete(GatewayRelayState).where(GatewayRelayState.gateway_id == device.device_id)
+    )
+
+
+async def revoke_device_gateway_acls(
+    provisioner: BrokerProvisioner,
+    *,
+    device_id: str,
+    parent_id: str | None,
+) -> None:
+    """Revoke `parent_id -> device_id` child ACLs and delete `gw-<device_id>` idempotently."""
+    if parent_id is not None:
+        await provisioner.revoke_gateway_child(parent_id, device_id)
+    await provisioner.delete_gateway_role(device_id)

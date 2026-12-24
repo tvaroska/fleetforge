@@ -19,10 +19,13 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
-#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "sdkconfig.h"
+
+#if !defined(CONFIG_IDF_TARGET_ESP32H2)
+#include "esp_wifi.h"
 
 static const char *TAG = "ff-wifi";
 
@@ -705,3 +708,53 @@ bool ff_net_wifi_is_offline_mode(void)
 {
     return s_venue_offline;
 }
+
+#else /* CONFIG_IDF_TARGET_ESP32H2 has no 802.11 Wi-Fi radio */
+
+volatile bool s_have_ip;
+volatile bool s_venue_offline;
+
+static const char *TAG = "ff-wifi";
+
+esp_err_t ff_net_wifi_start(const ff_cfg_t *cfg)
+{
+    (void)cfg;
+    ESP_LOGE(TAG, "target %s has no Wi-Fi radio; configure link=thread", CONFIG_IDF_TARGET);
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+bool ff_net_wifi_rssi(int *out_dbm)
+{
+    (void)out_dbm;
+    return false;
+}
+
+const char *ff_net_wifi_ssid(void)
+{
+    return NULL;
+}
+
+int ff_net_wifi_known_count(void)
+{
+    return 0;
+}
+
+esp_err_t ff_net_wifi_save_nvs(const char *ssid, const char *passphrase)
+{
+    (void)ssid;
+    (void)passphrase;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t ff_net_wifi_set_offline_mode(bool offline)
+{
+    s_venue_offline = offline;
+    return ESP_OK;
+}
+
+bool ff_net_wifi_is_offline_mode(void)
+{
+    return s_venue_offline;
+}
+
+#endif /* !CONFIG_IDF_TARGET_ESP32H2 */

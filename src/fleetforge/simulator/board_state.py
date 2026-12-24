@@ -164,10 +164,12 @@ OPTIONAL_AGENT_CAPABILITIES: tuple[str, ...] = (
     CAPABILITY_SELFTEST,
     "safe_window",
     "sig",
+    "delta",
 )
 DEFAULT_AGENT_CAPABILITIES: tuple[str, ...] = (
     *BASE_AGENT_CAPABILITIES,
     "sig",
+    "delta",
 )
 ALL_BUILTIN_CAPABILITIES: tuple[str, ...] = (
     *BASE_AGENT_CAPABILITIES,

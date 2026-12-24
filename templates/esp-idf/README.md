@@ -40,4 +40,12 @@ ESP-IDF 5.5 firmware for `{{TARGET}}` managed over the air by [Fleetforge](https
 2. Build unsigned SBv2 artifacts with `just build-docker-secureboot` (uses `sdkconfig.secureboot` and `partitions.secureboot.csv` at `0x10000`) and sign externally with `just sign-secureboot /path/to/sb2-key.pem`.
 3. Adopt the `ab-4m-sb2-v1` partition table fingerprint in Fleetforge via `/v1/partition-profiles` (PATCH `/v1/partition-profiles/{sha256}`) before pushing `ab-4m-sb2-v1` OTA artifacts.
 
+## Thread 802.15.4 IPv6 Mesh (`esp32c6` / `esp32h2`)
+
+For battery-powered Thread mesh deployments behind an OpenThread Border Router:
+
+1. Scaffold with `--target esp32c6` or `--target esp32h2` and build with `just build-docker-thread` (uses `sdkconfig.thread` + `sdkconfig.thread.{{target}}`).
+2. Flash `ff_cfg` with `--link thread --thread-dataset <active_dataset_tlv_hex> --power sleepy --wake 1800` pointing at your Border Router's IPv6 / NAT64 MQTTS and `edge_relay` HTTPS cache endpoints.
+3. Precompute `ffdelta-v1` patches (`POST /v1/artifact/{to_sha256}/deltas`) so 100+ sleepy nodes stay within the `2`-concurrent Thread airtime cap.
+
 See `AGENTS.md` for the complete Fleetforge C API reference, rollback safety rules, and hardware DRAM budget.

@@ -45,10 +45,41 @@ static const char *TAG = "ff-cfg";
 /* Optional local-CA PEM trust anchor (`ca`, S-4). Static rather than embedded in ff_cfg_t
  * so stack-allocated ff_cfg_t instances stay under -Wframe-larger-than=1024. */
 static char s_ca_pem[FF_CFG_MAX_CA_PEM];
+static char s_thread_dataset[FF_CFG_MAX_THREAD_DATASET];
 static char s_api_base[FF_CFG_MAX_URI];
 
 static esp_err_t copy_string(const cJSON *root, const char *key, char *dest, size_t cap,
                              bool required);
+
+static esp_err_t parse_thread_dataset(const cJSON *root)
+{
+    s_thread_dataset[0] = '\0';
+    esp_err_t err =
+        copy_string(root, "thread_dataset", s_thread_dataset, sizeof(s_thread_dataset), false);
+    if (err != ESP_OK) {
+        s_thread_dataset[0] = '\0';
+        return err;
+    }
+    if (s_thread_dataset[0] == '\0') {
+        return ESP_OK;
+    }
+    size_t len = strlen(s_thread_dataset);
+    if (len > 508U || (len % 2U) != 0U) {
+        ESP_LOGE(TAG, "config key 'thread_dataset' must be even-length hex <= 508 chars");
+        s_thread_dataset[0] = '\0';
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0; i < len; i++) {
+        char c = s_thread_dataset[i];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!ok) {
+            ESP_LOGE(TAG, "config key 'thread_dataset' must contain hex characters only");
+            s_thread_dataset[0] = '\0';
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+    return ESP_OK;
+}
 
 static esp_err_t parse_ca(const cJSON *root)
 {
@@ -221,6 +252,7 @@ static esp_err_t parse_nets(const cJSON *root, ff_cfg_t *out)
 static esp_err_t parse_payload(const char *payload, size_t length, ff_cfg_t *out)
 {
     s_ca_pem[0] = '\0';
+    s_thread_dataset[0] = '\0';
     cJSON *root = cJSON_ParseWithLength(payload, length);
     if (root == NULL) {
         ESP_LOGE(TAG, "config payload is not JSON");
@@ -289,20 +321,26 @@ static esp_err_t parse_payload(const char *payload, size_t length, ff_cfg_t *out
         out->link = FF_LINK_WIFI;
     } else if (strcmp(link, "ethernet") == 0) {
         out->link = FF_LINK_ETHERNET;
+    } else if (strcmp(link, "thread") == 0) {
+        out->link = FF_LINK_THREAD;
     } else {
-        ESP_LOGE(TAG, "config link '%s' is neither wifi nor ethernet", link);
+        ESP_LOGE(TAG, "config link '%s' is not wifi, ethernet, or thread", link);
         err = ESP_ERR_INVALID_ARG;
         goto done;
     }
 
     if ((err = parse_ca(root)) != ESP_OK)
         goto done;
+    if ((err = parse_thread_dataset(root)) != ESP_OK)
+        goto done;
     out->ca_pem = s_ca_pem[0] != '\0' ? s_ca_pem : NULL;
+    out->thread_dataset = s_thread_dataset[0] != '\0' ? s_thread_dataset : NULL;
     snprintf(s_api_base, sizeof(s_api_base), "%s", out->api_base);
 
 done:
     if (err != ESP_OK) {
         s_ca_pem[0] = '\0';
+        s_thread_dataset[0] = '\0';
         s_api_base[0] = '\0';
     }
     cJSON_Delete(root);
@@ -315,6 +353,7 @@ esp_err_t ff_cfg_load(ff_cfg_t *out)
         return ESP_ERR_INVALID_ARG;
     }
     s_ca_pem[0] = '\0';
+    s_thread_dataset[0] = '\0';
     s_api_base[0] = '\0';
 
     const esp_partition_t *part = esp_partition_find_first(
@@ -410,7 +449,13 @@ esp_err_t ff_cfg_load(ff_cfg_t *out)
 const char *ff_cfg_link_name(ff_link_t link)
 {
     /* The exact strings spec/device-protocol.md prints for `link_type` in up/announce. */
-    return link == FF_LINK_ETHERNET ? "ethernet" : "wifi";
+    if (link == FF_LINK_ETHERNET) {
+        return "ethernet";
+    }
+    if (link == FF_LINK_THREAD) {
+        return "thread";
+    }
+    return "wifi";
 }
 
 void ff_cfg_log(const ff_cfg_t *cfg)
@@ -445,6 +490,10 @@ void ff_cfg_log(const ff_cfg_t *cfg)
     if (s_ca_pem[0] != '\0') {
         ESP_LOGI(TAG, "  ca        custom (%u bytes)", (unsigned)strlen(s_ca_pem));
     }
+    if (s_thread_dataset[0] != '\0') {
+        ESP_LOGI(TAG, "  thread    dataset %u hex chars (never printed)",
+                 (unsigned)strlen(s_thread_dataset));
+    }
     /* Lengths only. A serial console is shoulder-surfable and often logged to a file. */
     ESP_LOGI(TAG, "  secrets   token %u chars, passphrase %u chars (never printed)",
              (unsigned)strlen(cfg->token), (unsigned)strlen(cfg->nets[0].psk));
@@ -453,6 +502,11 @@ void ff_cfg_log(const ff_cfg_t *cfg)
 const char *ff_cfg_ca_pem(void)
 {
     return s_ca_pem[0] != '\0' ? s_ca_pem : NULL;
+}
+
+const char *ff_cfg_thread_dataset(void)
+{
+    return s_thread_dataset[0] != '\0' ? s_thread_dataset : NULL;
 }
 
 size_t ff_cfg_ca_pem_len(void)

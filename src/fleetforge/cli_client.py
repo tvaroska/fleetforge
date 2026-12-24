@@ -15,7 +15,7 @@ from typing import Any, Protocol
 
 DEFAULT_PUBLIC_REPO_URL = "https://github.com/tvaroska/fleetforge"
 DEFAULT_FLEETFORGE_URL = "https://bingo.tvaroska.sk"
-SUPPORTED_IDF_TARGETS = ("esp32s3", "esp32c6", "esp32", "esp32c3")
+SUPPORTED_IDF_TARGETS = ("esp32s3", "esp32c6", "esp32h2", "esp32", "esp32c3")
 
 
 class RequestJsonFn(Protocol):

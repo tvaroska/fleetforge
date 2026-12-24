@@ -15,8 +15,11 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "sdkconfig.h"
+
+#if !defined(CONFIG_IDF_TARGET_ESP32H2)
+#include "esp_wifi.h"
 
 #if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
 #include "host/ble_hs.h"
@@ -459,3 +462,19 @@ void ff_net_wifi_improv_authorize(void)
         improv_ble_notify_status();
     }
 }
+
+#else /* CONFIG_IDF_TARGET_ESP32H2 has no Wi-Fi radio */
+
+void improv_ble_window_start(void) {}
+void improv_ble_window_stop(void) {}
+void improv_ble_on_sta_disconnected(void) {}
+void improv_ble_on_got_ip(void) {}
+
+void ff_net_wifi_set_improv_ble_enabled(bool enabled)
+{
+    (void)enabled;
+}
+
+void ff_net_wifi_improv_authorize(void) {}
+
+#endif /* !CONFIG_IDF_TARGET_ESP32H2 */

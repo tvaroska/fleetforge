@@ -55,6 +55,16 @@ extern "C" {
 /* R6-SEC-1: detached ECDSA P-256 signature (`ecdsa-p256-sha256:<base64_der>`). */
 #define FF_OTA_MAX_SIG 160
 
+/* V3-1: optional `artifact.delta` (`ffdelta-v1`) binary patch descriptor. Kept out-of-line
+ * via pointer on `ff_ota_cmd_t` so callers holding `ff_ota_cmd_t` on the stack remain well
+ * below `-Wframe-larger-than=1024`. */
+typedef struct {
+    char url[512];
+    char from_sha256[65];
+    char patch_sha256[65];
+    size_t size;
+} ff_ota_delta_t;
+
 typedef struct {
     char cmd_id[64];
     /* The signed download link (spec/device-protocol.md → `dn/cmd`). It is a BEARER
@@ -73,6 +83,8 @@ typedef struct {
     /* R5-fw-3: the command's deadline, already clamped by on_stage (30-3600 s;
      * CONFIRM_TIMEOUT_S when absent). ff_ota only records it. */
     uint32_t confirm_timeout_s;
+    /* V3-1: optional binary delta patch descriptor, or NULL for full artifact download. */
+    const ff_ota_delta_t *delta;
 } ff_ota_cmd_t;
 
 /* Spawn the OTA task and return immediately; every outcome is reported on `up/status`.
@@ -154,6 +166,9 @@ bool ff_ota_requires_signature(void);
 
 /* D-1: True when either slot of `s_signing_pubkey_ring` contains a committed dev key. */
 bool ff_ota_uses_dev_signing_key(void);
+
+/* V3-1: True when this firmware supports streaming on-device `ffdelta-v1` delta OTA. */
+bool ff_ota_supports_delta(void);
 
 /* H5 / R7-cargo-1: Pluggable non-app cargo handler (`artifact.type` != "app").
  * Streams downloaded chunks to `write_cb(offset, data, len, ctx)` and invokes

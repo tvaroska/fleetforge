@@ -93,6 +93,7 @@ KNOWN_KEYS = (
     "wake_s",
     "nets",
     "ca",
+    "thread_dataset",
 )
 
 # Known-network limits, retyped from `agent/components/fleetforge/include/ff_cfg.h` (`FF_CFG_MAX_NETS`, and the field
@@ -106,6 +107,7 @@ MAX_URI_BYTES = 159
 MAX_TOKEN_BYTES = 127
 MAX_NTP_BYTES = 63
 MAX_CA_PEM_BYTES = 1023
+MAX_THREAD_DATASET_HEX = 508
 MAX_HB_S = 86400
 
 # The two the firmware cannot invent a default for: it has nowhere to enroll and nowhere
@@ -113,9 +115,9 @@ MAX_HB_S = 86400
 REQUIRED_KEYS = ("api_base", "mqtt_uri")
 
 # Which of the keys above are secrets, for `describe()` and for the CLI's echo.
-SECRET_KEYS = ("token", "psk")
+SECRET_KEYS = ("token", "psk", "thread_dataset")
 
-LINKS = ("wifi", "ethernet")
+LINKS = ("wifi", "ethernet", "thread")
 POWER_CLASSES = ("always_on", "sleepy")
 
 # 0600 / 0700, the `.sim/` posture: a written blob holds a live enrollment token.
@@ -284,6 +286,8 @@ def fields_from_args(args: argparse.Namespace) -> dict[str, Any]:
         fields["nets"] = _nets_from_args(args.net)
     if getattr(args, "ca", None) is not None:
         fields["ca"] = _load_ca_pem(args.ca)
+    if getattr(args, "thread_dataset", None):
+        fields["thread_dataset"] = str(args.thread_dataset).strip().lower()
     return fields
 
 
@@ -403,6 +407,20 @@ def _validate_ca(fields: dict[str, Any]) -> None:
         raise ConfigError("ca must contain a PEM CERTIFICATE block")
 
 
+def _validate_thread_dataset(fields: dict[str, Any]) -> None:
+    dataset = fields.get("thread_dataset")
+    if dataset is None:
+        return
+    if not isinstance(dataset, str) or not dataset:
+        raise ConfigError("thread_dataset must be a non-empty even-length hex TLV string")
+    if len(dataset) > MAX_THREAD_DATASET_HEX or (len(dataset) % 2) != 0:
+        raise ConfigError(
+            f"thread_dataset must be even-length hex of at most {MAX_THREAD_DATASET_HEX} chars"
+        )
+    if any(ch not in "0123456789abcdefABCDEF" for ch in dataset):
+        raise ConfigError("thread_dataset must contain hexadecimal characters only")
+
+
 def validate(fields: dict[str, Any]) -> None:
     """Refuse a config the *server* or the firmware would refuse, before it is flashed.
 
@@ -422,6 +440,7 @@ def validate(fields: dict[str, Any]) -> None:
     _validate_networks(fields)
     _validate_endpoints(fields)
     _validate_ca(fields)
+    _validate_thread_dataset(fields)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -464,6 +483,11 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         help=f"optional local-CA PEM certificate file (<= {MAX_CA_PEM_BYTES} bytes, S-4)",
+    )
+    parser.add_argument(
+        "--thread-dataset",
+        default="",
+        help=f"optional OpenThread active dataset TLV hex (<= {MAX_THREAD_DATASET_HEX} chars, V3-2)",
     )
     parser.add_argument(
         "--print", dest="show", action="store_true", help="decode a written blob back"

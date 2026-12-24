@@ -51,6 +51,13 @@
 #define resume_range_perform ff_ota__resume_range_perform
 #define resolve_artifact_url ff_ota__resolve_artifact_url
 #define run_cargo_ota ff_ota__run_cargo_ota
+#define try_delta_ota ff_ota__try_delta_ota
+
+typedef enum {
+    FF_DELTA_STAGE_OK = 0,
+    FF_DELTA_STAGE_FALLBACK = 1,
+    FF_DELTA_STAGE_CANCELLED = 2,
+} ff_ota_delta_rc_t;
 
 extern volatile bool s_running;
 extern volatile bool s_dock_staging;
@@ -75,4 +82,5 @@ esp_err_t resume_range_perform(esp_https_ota_handle_t handle, const ff_ota_cmd_t
                                bool *stalled, bool *cancel_seen);
 esp_err_t resolve_artifact_url(const char *url, char *out);
 void run_cargo_ota(const ff_ota_cmd_t *cmd);
+ff_ota_delta_rc_t try_delta_ota(const ff_ota_cmd_t *cmd, const esp_partition_t *target);
 #endif

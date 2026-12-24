@@ -50,6 +50,9 @@ extern "C" {
 /* Optional PEM root CA trust anchor (`ca`, S-4). Stored outside ff_cfg_t in ff_cfg.c so
  * callers keeping ff_cfg_t on the stack stay under -Wframe-larger-than=1024. */
 #define FF_CFG_MAX_CA_PEM 1024
+/* Optional OpenThread active operational dataset TLV hex (`thread_dataset`, V3-2).
+ * Up to 254 raw TLV bytes = 508 hex chars + NUL, stored statically in ff_cfg.c. */
+#define FF_CFG_MAX_THREAD_DATASET 512
 
 /* Known networks (spec/device-protocol.md -> Known networks): the top-level ssid/psk plus
  * up to three more in `nets`. Retyped against agent/tools/ff_cfg.py::MAX_NETWORKS, which
@@ -63,12 +66,13 @@ extern "C" {
 #define FF_CFG_DEFAULT_NTP "pool.ntp.org"
 #define FF_CFG_DEFAULT_POWER "always_on"
 
-/* The link seam's two implementations (ff_net.h). Lives here, not in ff_net.h, because
+/* The link Port's implementations (ff_net.h). Lives here, not in ff_net.h, because
  * ff_cfg is the lowest layer and the config is what selects the adapter — ff_net.h
  * includes this header rather than the other way round. */
 typedef enum {
     FF_LINK_WIFI = 0,
     FF_LINK_ETHERNET = 1,
+    FF_LINK_THREAD = 2,
 } ff_link_t;
 
 /* One known network. `psk` "" is an open network. NEVER spelled wifi_ssid — see ff_cfg.c. */
@@ -94,6 +98,8 @@ typedef struct {
     /* Optional local-CA PEM trust anchor (`ca`, S-4), or NULL when absent. Points to
      * static storage owned by ff_cfg.c so ff_cfg_t stays under 1 KB on caller stacks. */
     const char *ca_pem;
+    /* Optional OpenThread active dataset TLV hex (`thread_dataset`, V3-2), or NULL. */
+    const char *thread_dataset;
 } ff_cfg_t;
 
 /*

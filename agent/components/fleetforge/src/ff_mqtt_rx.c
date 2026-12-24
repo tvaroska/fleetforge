@@ -215,6 +215,41 @@ static void on_stage(const cJSON *root, const char *id)
         return;
     }
 
+    /* V3-1: parse optional `artifact.delta` (`ffdelta-v1`) out-of-line into static storage so
+     * `on_stage` stays under `-Wframe-larger-than=1024`; any malformed or unsupported delta
+     * object is ignored so the board falls back cleanly to full `artifact.url`. */
+    static ff_ota_delta_t s_stage_delta;
+    const cJSON *delta_obj = cJSON_GetObjectItemCaseSensitive(artifact, "delta");
+    if (cJSON_IsObject(delta_obj) && strcmp(cmd.type, "app") == 0) {
+        char fmt[24];
+        memset(&s_stage_delta, 0, sizeof(s_stage_delta));
+        const cJSON *dsize = cJSON_GetObjectItemCaseSensitive(delta_obj, "size");
+        const double raw_dsize = cJSON_IsNumber(dsize) ? dsize->valuedouble : -1.0;
+        const bool fmt_ok =
+            take_string(delta_obj, "format", fmt, sizeof(fmt)) == FIELD_OK &&
+            strcmp(fmt, "ffdelta-v1") == 0;
+        const bool url_ok =
+            take_string(delta_obj, "url", s_stage_delta.url, sizeof(s_stage_delta.url)) == FIELD_OK;
+        const bool from_ok =
+            take_string(delta_obj, "from_sha256", s_stage_delta.from_sha256,
+                        sizeof(s_stage_delta.from_sha256)) == FIELD_OK &&
+            is_lowercase_sha256(s_stage_delta.from_sha256);
+        const bool patch_ok =
+            take_string(delta_obj, "patch_sha256", s_stage_delta.patch_sha256,
+                        sizeof(s_stage_delta.patch_sha256)) == FIELD_OK &&
+            is_lowercase_sha256(s_stage_delta.patch_sha256);
+        const bool dsize_ok =
+            raw_dsize > 0.0 && raw_dsize <= (double)(16U * 1024U * 1024U) &&
+            (double)(size_t)raw_dsize == raw_dsize;
+        if (fmt_ok && url_ok && from_ok && patch_ok && dsize_ok) {
+            s_stage_delta.size = (size_t)raw_dsize;
+            cmd.delta = &s_stage_delta;
+        } else {
+            ESP_LOGW(TAG, "stage id=%s: ignoring unsupported or malformed artifact.delta",
+                     cmd.cmd_id);
+        }
+    }
+
     cmd.apply_now = true;
     const cJSON *apply = cJSON_GetObjectItemCaseSensitive(root, "apply");
     if (cJSON_IsString(apply) && strcmp(apply->valuestring, "on_command") == 0) {

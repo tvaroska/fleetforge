@@ -243,11 +243,14 @@ class FakeDynsecSession:
 
 
 class RecordingProvisioner:
-    """`BrokerProvisioner` double recording `ensure_client` and `remove_client` calls."""
+    """`BrokerProvisioner` double recording `ensure_client`, `remove_client`, and gateway ACL calls."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
         self.removed: list[str] = []
+        self.granted_children: list[tuple[str, str]] = []
+        self.revoked_children: list[tuple[str, str]] = []
+        self.deleted_gateway_roles: list[str] = []
         self.result = True
         self.error: Exception | None = None
 
@@ -259,6 +262,24 @@ class RecordingProvisioner:
 
     async def remove_client(self, device_id: str) -> bool:
         self.removed.append(device_id)
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    async def grant_gateway_child(self, gateway_id: str, child_id: str) -> bool:
+        self.granted_children.append((gateway_id, child_id))
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    async def revoke_gateway_child(self, gateway_id: str, child_id: str) -> bool:
+        self.revoked_children.append((gateway_id, child_id))
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    async def delete_gateway_role(self, gateway_id: str) -> bool:
+        self.deleted_gateway_roles.append(gateway_id)
         if self.error is not None:
             raise self.error
         return self.result

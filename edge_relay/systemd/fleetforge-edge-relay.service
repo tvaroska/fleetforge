@@ -1,0 +1,19 @@
+[Unit]
+Description=Fleetforge UGV Edge-Relay Daemon
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fleetforge
+Group=fleetforge
+ExecStart=/usr/bin/python3 -m edge_relay run --config /etc/fleetforge/edge-relay.json
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/fleetforge-relay
+
+[Install]
+WantedBy=multi-user.target

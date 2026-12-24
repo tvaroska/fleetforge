@@ -22,7 +22,9 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
+#if !defined(CONFIG_IDF_TARGET_ESP32H2)
 #include "esp_wifi.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "sdkconfig.h"
 #endif
@@ -34,7 +36,8 @@
 #define ESP_ERR_INVALID_SIZE 0x104
 #endif
 
-#if defined(CONFIG_FF_NET_SOFTAP_ENABLED) || defined(FF_NET_SOFTAP_HOST_TEST)
+#if (defined(CONFIG_FF_NET_SOFTAP_ENABLED) && !defined(CONFIG_IDF_TARGET_ESP32H2)) || \
+    defined(FF_NET_SOFTAP_HOST_TEST)
 
 #if !defined(FF_NET_SOFTAP_HOST_TEST)
 #include "freertos/task.h"

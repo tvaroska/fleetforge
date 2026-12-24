@@ -99,6 +99,7 @@ static StaticTask_t s_ota_tcb;
 static StackType_t *s_ota_stack;
 static TaskHandle_t s_ota_task;
 static ff_ota_cmd_t s_ota_cmd;
+static ff_ota_delta_t s_ota_delta;
 
 bool cancel_requested(void)
 {
@@ -268,6 +269,19 @@ static void ota_task(void *arg)
         goto done;
     }
 
+    if (cmd->delta != NULL && ff_ota_supports_delta()) {
+        ff_ota_delta_rc_t delta_rc = try_delta_ota(cmd, target);
+        if (delta_rc == FF_DELTA_STAGE_OK) {
+            goto staged_post_finish;
+        }
+        if (delta_rc == FF_DELTA_STAGE_CANCELLED) {
+            report_cancelled(cmd);
+            goto done;
+        }
+        ESP_LOGW(TAG, "update %s: delta OTA unavailable; falling back to full artifact.url",
+                 cmd->cmd_id);
+    }
+
     resolved = malloc(OTA_RESOLVED_URL_MAX);
     if (resolved == NULL) {
         fail(cmd, "out of memory");
@@ -428,6 +442,7 @@ static void ota_task(void *arg)
                   "partition",
              cmd->cmd_id, digest, target->label);
 
+    bool cancel_now = false;
     err = esp_https_ota_finish(handle);
     if (err != ESP_OK) {
         if (err == ESP_ERR_OTA_VALIDATE_FAILED) {
@@ -440,7 +455,7 @@ static void ota_task(void *arg)
         goto done;
     }
 
-    bool cancel_now;
+staged_post_finish:
     portENTER_CRITICAL(&s_cancel_lock);
     cancel_now = s_cancel;
     if (!cancel_now) {
@@ -563,6 +578,12 @@ esp_err_t ff_ota_start(const ff_ota_cmd_t *cmd)
     portEXIT_CRITICAL(&s_cancel_lock);
 
     memcpy(&s_ota_cmd, cmd, sizeof(s_ota_cmd));
+    if (cmd->delta != NULL) {
+        memcpy(&s_ota_delta, cmd->delta, sizeof(s_ota_delta));
+        s_ota_cmd.delta = &s_ota_delta;
+    } else {
+        s_ota_cmd.delta = NULL;
+    }
 
     if (s_ota_task == NULL) {
         if (s_ota_stack == NULL) {

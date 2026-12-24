@@ -92,6 +92,29 @@ class BrokerProvisioner(Protocol):
         """
         ...
 
+    async def grant_gateway_child(self, gateway_id: str, child_id: str) -> bool:
+        """Grant `gateway_id` narrow per-child MQTT relay ACLs for `child_id` (`V3-1`).
+
+        Creates/ensures role `gw-<gateway_id>`, attaches it to `gateway_id`, and grants
+        exact-child `publishClientSend` (`up/#`), `subscribePattern` (`dn/#`), and
+        `publishClientReceive` (`dn/#`). **Idempotent by contract.**
+        """
+        ...
+
+    async def revoke_gateway_child(self, gateway_id: str, child_id: str) -> bool:
+        """Revoke `gateway_id`'s per-child MQTT relay ACLs for `child_id` (`V3-1`).
+
+        **Idempotent by contract** — revoking an absent role or ACL returns `True`.
+        """
+        ...
+
+    async def delete_gateway_role(self, gateway_id: str) -> bool:
+        """Delete `gw-<gateway_id>` so a decommissioned/transferred gateway keeps zero stale ACLs.
+
+        **Idempotent by contract** — deleting an absent role returns `True`.
+        """
+        ...
+
 
 class NullProvisioner:
     """Provisions nothing, because no dynsec control credential is configured.
@@ -124,5 +147,31 @@ class NullProvisioner:
             "broker decommission skipped for %s: MQTT_DYNSEC_USERNAME/_PASSWORD are "
             "unset, so no broker client was removed.",
             device_id,
+        )
+        return False
+
+    async def grant_gateway_child(self, gateway_id: str, child_id: str) -> bool:
+        """Log one WARNING and grant nothing when no dynsec credential is configured."""
+        logger.warning(
+            "gateway child ACL grant skipped (%s -> %s): MQTT_DYNSEC_USERNAME/_PASSWORD are unset.",
+            gateway_id,
+            child_id,
+        )
+        return False
+
+    async def revoke_gateway_child(self, gateway_id: str, child_id: str) -> bool:
+        """Log one WARNING and revoke nothing when no dynsec credential is configured."""
+        logger.warning(
+            "gateway child ACL revoke skipped (%s -> %s): MQTT_DYNSEC_USERNAME/_PASSWORD are unset.",
+            gateway_id,
+            child_id,
+        )
+        return False
+
+    async def delete_gateway_role(self, gateway_id: str) -> bool:
+        """Log one WARNING and delete nothing when no dynsec credential is configured."""
+        logger.warning(
+            "gateway role delete skipped (%s): MQTT_DYNSEC_USERNAME/_PASSWORD are unset.",
+            gateway_id,
         )
         return False

@@ -71,6 +71,7 @@ from fleetforge.presence import is_online
 from fleetforge.progress import has_already_arrived, latest_progress
 from fleetforge.retention import LOG_MAX_LINES_PER_DEVICE
 from fleetforge.surface_store import purge_device_surfaces
+from fleetforge.swarm_gateway import detach_device_swarm_links, revoke_device_gateway_acls
 from fleetforge.telemetry_store import TELEMETRY_NAME_RE, latest_metrics, read_series
 
 logger = logging.getLogger(__name__)
@@ -455,6 +456,7 @@ async def update_device(
     admin: AdminDep,
     settings: SettingsDep,
     sessionmaker: SessionMakerDep,
+    provisioner: BrokerDep,
     publisher: CommandPublisherDep,
 ) -> DeviceSummary:
     """Merge-patch `name` / `group_id`; returns the updated row as the list shows it.
@@ -478,6 +480,7 @@ async def update_device(
             required_scope="deploy",
             not_found=_no_such_device(device_id),
         )
+        old_parent_id = device.parent_device_id
         target_project_id = (
             await _resolve_target_project_id(session, device, body, admin)
             if "project" in fields
@@ -506,6 +509,19 @@ async def update_device(
                 ),
             )
             if "project" in changed:
+                try:
+                    await revoke_device_gateway_acls(
+                        provisioner, device_id=device_id, parent_id=old_parent_id
+                    )
+                except BrokerProvisioningError as exc:
+                    await session.rollback()
+                    logger.warning("broker ACL cleanup failed transferring %s: %s", device_id, exc)
+                    raise HTTPException(
+                        status.HTTP_503_SERVICE_UNAVAILABLE,
+                        "broker unavailable during project transfer",
+                        headers={"Retry-After": "5"},
+                    ) from exc
+                await detach_device_swarm_links(session, device)
                 await purge_device_surfaces(session, device_id)
                 revoked_certs = await revoke_all_device_certificates(
                     session, device_id=device_id, reason="project_transfer", now=now
@@ -596,9 +612,11 @@ async def _decommission_device_impl(
             min_role=ProjectRole.OPERATOR,
             not_found=_no_such_device(device_id),
         )
+        parent_id = device.parent_device_id
 
     try:
         await provisioner.remove_client(device_id)
+        await revoke_device_gateway_acls(provisioner, device_id=device_id, parent_id=parent_id)
     except BrokerProvisioningError as exc:
         logger.warning("broker client removal failed for %s: %s", device_id, exc)
         raise HTTPException(
@@ -628,6 +646,7 @@ async def _decommission_device_impl(
         device.stay_awake = False
         device.is_dev = False
         device.group_id = None
+        await detach_device_swarm_links(session, device)
         await purge_device_surfaces(session, device_id)
         revoked_certs = await revoke_all_device_certificates(
             session, device_id=device_id, reason="decommissioned", now=now

@@ -49,6 +49,7 @@ import aiomqtt
 
 from fleetforge.broker.provisioner import BrokerProvisioningError, generate_broker_password
 from fleetforge.config import Settings
+from fleetforge.identity import is_valid_device_id
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,13 @@ CREATE_CLIENT = "createClient"
 SET_CLIENT_PASSWORD = "setClientPassword"  # noqa: S105 - a dynsec command name
 ENABLE_CLIENT = "enableClient"
 DELETE_CLIENT = "deleteClient"
+CREATE_ROLE = "createRole"
+DELETE_ROLE = "deleteRole"
+ADD_ROLE_ACL = "addRoleACL"
+REMOVE_ROLE_ACL = "removeRoleACL"
+GET_CLIENT = "getClient"
+ADD_CLIENT_ROLE = "addClientRole"
+REMOVE_CLIENT_ROLE = "removeClientRole"
 
 # Retained uplink channels a device publishes (`spec/device-protocol.md` → *Topic
 # namespace* and `db/models.py` → `decommissioned_at`). Cleared with a zero-byte
@@ -80,6 +88,7 @@ class DynsecResponse:
 
     command: str
     error: str | None
+    data: dict[str, Any] | None = None
 
 
 def new_correlation() -> str:
@@ -134,6 +143,91 @@ def delete_client_command(username: str, correlation: str) -> dict[str, Any]:
     }
 
 
+def gateway_relay_role(gateway_id: str) -> str:
+    """Canonical per-gateway dynsec role name (`gw-<gateway_id>`) holding per-child ACLs."""
+    if not is_valid_device_id(gateway_id):
+        raise ValueError(f"invalid gateway_id for dynsec role: {gateway_id!r}")
+    return f"gw-{gateway_id}"
+
+
+def child_relay_acls(child_id: str) -> tuple[tuple[str, str], ...]:
+    """Exact per-child MQTT ACL triples a parent gateway needs (`V3-1`).
+
+    Narrow by design: lets the gateway republish `child_id`'s `up/#` and subscribe/receive
+    `child_id`'s `dn/#`, without ever granting `dn/#` publish or wildcard `+` access.
+    """
+    if not is_valid_device_id(child_id):
+        raise ValueError(f"invalid child_id for dynsec ACL: {child_id!r}")
+    return (
+        ("publishClientSend", f"ff/v1/d/{child_id}/up/#"),
+        ("subscribePattern", f"ff/v1/d/{child_id}/dn/#"),
+        ("publishClientReceive", f"ff/v1/d/{child_id}/dn/#"),
+    )
+
+
+def create_role_command(rolename: str, correlation: str) -> dict[str, Any]:
+    """`createRole` — create a named dynsec role."""
+    return {"command": CREATE_ROLE, "rolename": rolename, "correlationData": correlation}
+
+
+def delete_role_command(rolename: str, correlation: str) -> dict[str, Any]:
+    """`deleteRole` — delete a named dynsec role."""
+    return {"command": DELETE_ROLE, "rolename": rolename, "correlationData": correlation}
+
+
+def add_role_acl_command(
+    rolename: str, acltype: str, topic: str, *, allow: bool, correlation: str
+) -> dict[str, Any]:
+    """`addRoleACL` — add one literal/pattern topic rule to `rolename`."""
+    return {
+        "command": ADD_ROLE_ACL,
+        "rolename": rolename,
+        "acltype": acltype,
+        "topic": topic,
+        "allow": allow,
+        "priority": -1,
+        "correlationData": correlation,
+    }
+
+
+def remove_role_acl_command(
+    rolename: str, acltype: str, topic: str, correlation: str
+) -> dict[str, Any]:
+    """`removeRoleACL` — remove one topic rule from `rolename`."""
+    return {
+        "command": REMOVE_ROLE_ACL,
+        "rolename": rolename,
+        "acltype": acltype,
+        "topic": topic,
+        "correlationData": correlation,
+    }
+
+
+def get_client_command(username: str, correlation: str) -> dict[str, Any]:
+    """`getClient` — inspect a client's current role list before `addClientRole`."""
+    return {"command": GET_CLIENT, "username": username, "correlationData": correlation}
+
+
+def add_client_role_command(username: str, rolename: str, correlation: str) -> dict[str, Any]:
+    """`addClientRole` — attach `rolename` to `username`."""
+    return {
+        "command": ADD_CLIENT_ROLE,
+        "username": username,
+        "rolename": rolename,
+        "correlationData": correlation,
+    }
+
+
+def remove_client_role_command(username: str, rolename: str, correlation: str) -> dict[str, Any]:
+    """`removeClientRole` — detach `rolename` from `username`."""
+    return {
+        "command": REMOVE_CLIENT_ROLE,
+        "username": username,
+        "rolename": rolename,
+        "correlationData": correlation,
+    }
+
+
 def retained_up_topics(device_id: str) -> tuple[str, ...]:
     """The retained uplink topics (`RETAINED_UP_CHANNELS`) a decommissioned board's cleanup must clear."""
     return tuple(f"ff/v1/d/{device_id}/up/{ch}" for ch in RETAINED_UP_CHANNELS)
@@ -179,7 +273,13 @@ def parse_response(raw: bytes, *, expect: str, correlation: str) -> DynsecRespon
         raise BrokerProvisioningError(f"dynsec response for {expect} has a stale correlationData")
 
     error = entry.get("error")
-    return DynsecResponse(command=command, error=str(error) if error is not None else None)
+    raw_data = entry.get("data")
+    data = raw_data if isinstance(raw_data, dict) else None
+    return DynsecResponse(
+        command=command,
+        error=str(error) if error is not None else None,
+        data=data,
+    )
 
 
 def is_already_exists(error: str) -> bool:
@@ -410,3 +510,119 @@ class DynsecProvisioner:
         )
         if response.error is not None:
             raise BrokerProvisioningError(f"dynsec {expect} refused: {response.error}")
+
+    async def grant_gateway_child(self, gateway_id: str, child_id: str) -> bool:
+        """Create/ensure `gw-<gateway_id>`, attach it to `gateway_id`, and grant `child_id` ACLs."""
+        if not is_valid_device_id(gateway_id) or not is_valid_device_id(child_id):
+            raise BrokerProvisioningError("invalid device_id for gateway child ACL grant")
+        if gateway_id == child_id:
+            raise BrokerProvisioningError("gateway_id and child_id must be distinct")
+
+        role = gateway_relay_role(gateway_id)
+        acls = child_relay_acls(child_id)
+        try:
+            async with asyncio.timeout(self._timeout_s), self._session_factory() as session:
+                corr = new_correlation()
+                resp = await session.command(
+                    create_role_command(role, corr), expect=CREATE_ROLE, correlation=corr
+                )
+                if resp.error is not None and not is_already_exists(resp.error):
+                    raise BrokerProvisioningError(f"dynsec {CREATE_ROLE} refused: {resp.error}")
+
+                for acltype, topic in acls:
+                    corr = new_correlation()
+                    acl_resp = await session.command(
+                        add_role_acl_command(role, acltype, topic, allow=True, correlation=corr),
+                        expect=ADD_ROLE_ACL,
+                        correlation=corr,
+                    )
+                    if acl_resp.error is not None and not is_already_exists(acl_resp.error):
+                        raise BrokerProvisioningError(
+                            f"dynsec {ADD_ROLE_ACL} refused: {acl_resp.error}"
+                        )
+
+                # Inspect current roles first: Mosquitto 2.0.22 answers duplicate `addClientRole`
+                # with a generic "Internal error" instead of "already exists" (configure.sh).
+                corr = new_correlation()
+                client_resp = await session.command(
+                    get_client_command(gateway_id, corr), expect=GET_CLIENT, correlation=corr
+                )
+                if client_resp.error is not None:
+                    raise BrokerProvisioningError(
+                        f"dynsec {GET_CLIENT} refused: {client_resp.error}"
+                    )
+                client_obj = (client_resp.data or {}).get("client")
+                raw_roles = client_obj.get("roles") if isinstance(client_obj, dict) else []
+                existing_roles = {
+                    str(entry.get("rolename"))
+                    for entry in (raw_roles if isinstance(raw_roles, list) else [])
+                    if isinstance(entry, dict) and entry.get("rolename")
+                }
+                if role not in existing_roles:
+                    await self._run(
+                        session, add_client_role_command, ADD_CLIENT_ROLE, gateway_id, role
+                    )
+        except TimeoutError as exc:
+            raise BrokerProvisioningError(
+                f"dynsec timed out after {self._timeout_s}s granting {gateway_id} -> {child_id}"
+            ) from exc
+        except (aiomqtt.MqttError, OSError) as exc:
+            raise BrokerProvisioningError(
+                f"dynsec transport failure granting {gateway_id} -> {child_id}: {type(exc).__name__}"
+            ) from exc
+        return True
+
+    async def revoke_gateway_child(self, gateway_id: str, child_id: str) -> bool:
+        """Remove `child_id`'s relay ACL entries from `gw-<gateway_id>` idempotently."""
+        if not is_valid_device_id(gateway_id) or not is_valid_device_id(child_id):
+            raise BrokerProvisioningError("invalid device_id for gateway child ACL revoke")
+        if gateway_id == child_id:
+            return True
+
+        role = gateway_relay_role(gateway_id)
+        acls = child_relay_acls(child_id)
+        try:
+            async with asyncio.timeout(self._timeout_s), self._session_factory() as session:
+                for acltype, topic in acls:
+                    corr = new_correlation()
+                    resp = await session.command(
+                        remove_role_acl_command(role, acltype, topic, corr),
+                        expect=REMOVE_ROLE_ACL,
+                        correlation=corr,
+                    )
+                    if resp.error is not None and not is_not_found(resp.error):
+                        raise BrokerProvisioningError(
+                            f"dynsec {REMOVE_ROLE_ACL} refused: {resp.error}"
+                        )
+        except TimeoutError as exc:
+            raise BrokerProvisioningError(
+                f"dynsec timed out after {self._timeout_s}s revoking {gateway_id} -> {child_id}"
+            ) from exc
+        except (aiomqtt.MqttError, OSError) as exc:
+            raise BrokerProvisioningError(
+                f"dynsec transport failure revoking {gateway_id} -> {child_id}: {type(exc).__name__}"
+            ) from exc
+        return True
+
+    async def delete_gateway_role(self, gateway_id: str) -> bool:
+        """Delete `gw-<gateway_id>` idempotently so no stale child ACLs survive decommission/move."""
+        if not is_valid_device_id(gateway_id):
+            raise BrokerProvisioningError("invalid device_id for gateway role deletion")
+        role = gateway_relay_role(gateway_id)
+        try:
+            async with asyncio.timeout(self._timeout_s), self._session_factory() as session:
+                corr = new_correlation()
+                resp = await session.command(
+                    delete_role_command(role, corr), expect=DELETE_ROLE, correlation=corr
+                )
+                if resp.error is not None and not is_not_found(resp.error):
+                    raise BrokerProvisioningError(f"dynsec {DELETE_ROLE} refused: {resp.error}")
+        except TimeoutError as exc:
+            raise BrokerProvisioningError(
+                f"dynsec timed out after {self._timeout_s}s deleting role {role}"
+            ) from exc
+        except (aiomqtt.MqttError, OSError) as exc:
+            raise BrokerProvisioningError(
+                f"dynsec transport failure deleting role {role}: {type(exc).__name__}"
+            ) from exc
+        return True

@@ -101,8 +101,9 @@ static const char *TAG = "ff-lib";
  * tests/test_arduino_library.py pins this list to the TAGs in src/. */
 static const char *const FF_LOG_TAGS[] = {
     "ff-cfg", "ff-enroll", "ff-eth", "ff-id", "ff-lib", "ff-log", "ff-mqtt", "ff-net",
-    "ff-ota", "ff-progress", "ff-safe", "ff-safemode", "ff-sec", "ff-selftest", "ff-sleep",
-    "ff-softap", "ff-store", "ff-tel", "ff-time", "ff-txn", "ff-wifi",
+    "ff-ota", "ff-ota-delta", "ff-progress", "ff-safe", "ff-safemode", "ff-sec",
+    "ff-selftest", "ff-sleep", "ff-softap", "ff-store", "ff-tel", "ff-thread", "ff-time",
+    "ff-txn", "ff-wifi",
 };
 
 FleetforgeClass Fleetforge;

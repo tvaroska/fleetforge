@@ -62,6 +62,16 @@ build-docker-secureboot:
     @ls -lh build-sb2/{{app_name}}.bin
     @echo "Built {{app_name}} {{version}} ({{target}}, layout ab-4m-sb2-v1 — sign bootloader + app externally before flashing)"
 
+# Thread 802.15.4 IPv6 mesh build (`esp32c6` / `esp32h2`) with `ff_net_thread.c` + `ffdelta-v1` OTA.
+build-docker-thread:
+    docker run --rm -u $(id -u):$(id -g) \
+        -v "{{justfile_directory()}}":/w -w /w \
+        -e HOME=/tmp \
+        {{idf_image}} \
+        bash -euo pipefail -c '. $IDF_PATH/export.sh && DEFAULTS="sdkconfig.defaults;sdkconfig.thread" && if [ -f "sdkconfig.thread.{{target}}" ]; then DEFAULTS="${DEFAULTS};sdkconfig.thread.{{target}}"; fi && idf.py -B build-thread -DIDF_TARGET={{target}} -DSDKCONFIG_DEFAULTS="$DEFAULTS" build'
+    @ls -lh build-thread/{{app_name}}.bin
+    @echo "Built {{app_name}} {{version}} ({{target}}, Thread 802.15.4 IPv6 mesh, layout ab-4m-v1)"
+
 # Sign Secure Boot v2 bootloader + app binaries externally using espsecure.py (keyfile outside repo)
 sign-secureboot keyfile:
     espsecure.py sign_data --version 2 --keyfile "{{keyfile}}" --output build-sb2/bootloader/bootloader.signed.bin build-sb2/bootloader/bootloader.bin

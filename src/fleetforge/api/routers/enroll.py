@@ -235,6 +235,10 @@ async def enroll(
 
         existing = await session.get(Device, device_id)
         had_existing = existing is not None
+        prev_parent_id = existing.parent_device_id if existing is not None else None
+        reset_gateway_role = existing is not None and (
+            existing.decommissioned_at is not None or existing.project_id != row.project_id
+        )
         if (
             existing is not None
             and existing.decommissioned_at is None
@@ -374,6 +378,13 @@ async def enroll(
     # Committed. Only now does a broker credential get created — see docstring (4).
     try:
         provisioned = await provisioner.ensure_client(device_id, password)
+        if provisioned:
+            if reset_gateway_role:
+                await provisioner.delete_gateway_role(device_id)
+            if prev_parent_id is not None and prev_parent_id != body.parent_device_id:
+                await provisioner.revoke_gateway_child(prev_parent_id, device_id)
+            if body.parent_device_id is not None:
+                await provisioner.grant_gateway_child(body.parent_device_id, device_id)
     except BrokerProvisioningError as exc:
         logger.error(
             "broker provisioning failed for %s: %s. The enrollment is committed and the "

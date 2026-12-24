@@ -707,3 +707,69 @@ class TestLocalCaTrustAnchor:
                     "ca": bad_ca,
                 }
             )
+
+
+class TestThreadLinkAndDataset:
+    """V3-2: `link="thread"` and optional `thread_dataset` TLV hex across Python, TS, and C."""
+
+    SAMPLE_DATASET = "0e080000000000010000000300000f35060004001fffe00208dead00beef00cafe"
+
+    def test_cap_parity_and_static_storage(self) -> None:
+        header = FF_CFG_H.read_text(encoding="utf-8")
+        ts = FF_CFG_TS.read_text(encoding="utf-8")
+        assert "#define FF_CFG_MAX_THREAD_DATASET 512" in header
+        assert ff_cfg.MAX_THREAD_DATASET_HEX == 508
+        assert "export const MAX_THREAD_DATASET_HEX = 508" in ts
+        assert "thread" in ff_cfg.LINKS
+        assert "thread_dataset" in ff_cfg.KNOWN_KEYS
+        assert "'thread_dataset'" in ts
+        assert "char thread_dataset[" not in header
+        assert "static char s_thread_dataset[FF_CFG_MAX_THREAD_DATASET];" in FF_CFG_C.read_text(
+            encoding="utf-8"
+        )
+
+    def test_cli_round_trip_and_secret_redaction(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        out = tmp_path / "thread_cfg.bin"
+        rc = ff_cfg.main(
+            [
+                "--out",
+                str(out),
+                "--api-base",
+                "https://[fd00::1]:8443",
+                "--mqtt-uri",
+                "mqtts://[fd00::1]:8884",
+                "--link",
+                "thread",
+                "--power",
+                "sleepy",
+                "--wake",
+                "60",
+                "--thread-dataset",
+                self.SAMPLE_DATASET.upper(),
+                "--print",
+            ]
+        )
+        assert rc == 0
+        decoded = ff_cfg.decode(out.read_bytes())
+        assert decoded["link"] == "thread"
+        assert decoded["thread_dataset"] == self.SAMPLE_DATASET
+        shown = capsys.readouterr().out
+        assert self.SAMPLE_DATASET not in shown
+        assert "not shown" in shown
+
+    @pytest.mark.parametrize(
+        "bad_dataset",
+        ["", "abc", "zz" * 16, "00" * 255, 12345],
+    )
+    def test_validate_rejects_bad_thread_dataset(self, bad_dataset: Any) -> None:
+        with pytest.raises(ff_cfg.ConfigError):
+            ff_cfg.validate(
+                {
+                    "api_base": "https://[fd00::1]:8443",
+                    "mqtt_uri": "mqtts://[fd00::1]:8884",
+                    "link": "thread",
+                    "thread_dataset": bad_dataset,
+                }
+            )

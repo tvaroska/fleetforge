@@ -18,6 +18,7 @@ import {
   MAX_CA_PEM_BYTES,
   MAX_NETWORKS,
   MAX_PAYLOAD,
+  MAX_THREAD_DATASET_HEX,
   PARTITION_SIZE,
   VERSION,
   agentReadsNets,
@@ -194,6 +195,7 @@ describe('buildFfCfgFields', () => {
       wakeS: '120',
       nets: [{ ssid: 'b' }],
       ca: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n',
+      threadDataset: '0e080000000000010000',
     })
     expect(Object.keys(fields)).toEqual([...KEY_ORDER])
   })
@@ -449,5 +451,33 @@ describe('ff_cfg — optional local CA trust anchor (S-4)', () => {
         ca: `-----BEGIN CERTIFICATE-----\n${'A'.repeat(1000)}\n-----END CERTIFICATE-----\n`,
       }),
     ).toThrow(/1023/)
+  })
+})
+
+describe('ff_cfg — Thread link & active dataset TLV (V3-2)', () => {
+  it('accepts link=thread and normalizes threadDataset to lowercase hex', () => {
+    expect(MAX_THREAD_DATASET_HEX).toBe(508)
+    const fields = buildFfCfgFields({
+      apiBase: 'https://[fd00::1]:8443',
+      mqttUri: 'mqtts://[fd00::1]:8884',
+      link: 'thread',
+      power: 'sleepy',
+      wakeS: '60',
+      threadDataset: '  0E08DEADBEEF  ',
+    })
+    expect(fields.link).toBe('thread')
+    expect(fields.thread_dataset).toBe('0e08deadbeef')
+    expect(() => validateFfCfg(fields)).not.toThrow()
+    expect(encodeFfCfg(fields).length).toBe(PARTITION_SIZE)
+  })
+
+  it('rejects odd-length, non-hex, empty, and oversized thread_dataset values', () => {
+    const base: FfCfgFields = { ...MINIMAL, link: 'thread' }
+    expect(() => validateFfCfg({ ...base, thread_dataset: '' })).toThrow(/thread_dataset/)
+    expect(() => validateFfCfg({ ...base, thread_dataset: 'abc' })).toThrow(/thread_dataset/)
+    expect(() => validateFfCfg({ ...base, thread_dataset: 'zzzz' })).toThrow(/thread_dataset/)
+    expect(() =>
+      validateFfCfg({ ...base, thread_dataset: 'ab'.repeat(MAX_THREAD_DATASET_HEX / 2 + 1) }),
+    ).toThrow(/thread_dataset/)
   })
 })

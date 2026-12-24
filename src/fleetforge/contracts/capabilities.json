@@ -10,7 +10,8 @@
   "optional_builtin": [
     "selftest",
     "safe_window",
-    "sig"
+    "sig",
+    "delta"
   ],
   "default_agent": [
     "ota",
@@ -18,7 +19,8 @@
     "cancel",
     "rollback",
     "reboot",
-    "sig"
+    "sig",
+    "delta"
   ],
   "all_builtin": [
     "ota",
@@ -28,7 +30,8 @@
     "reboot",
     "selftest",
     "safe_window",
-    "sig"
+    "sig",
+    "delta"
   ],
   "dynamic_cargo_pattern": "^[a-z0-9_]{1,31}$"
 }

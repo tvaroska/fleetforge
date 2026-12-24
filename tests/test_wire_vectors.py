@@ -95,7 +95,8 @@ def test_capability_registry_matches_firmware_and_simulator() -> None:
 
     ota_raw = read_c_family("ff_ota")
     assert "#define FF_OTA_REQUIRE_SIGNATURE 1" in ota_raw
-    fw_default = (*fw_base, "sig")
+    assert "#define FF_OTA_DELTA_ENABLED 1" in ota_raw
+    fw_default = (*fw_base, "sig", "delta")
     fw_all = (*fw_base, *fw_optional)
 
     assert tuple(contract["base"]) == fw_base
@@ -355,6 +356,13 @@ static const char *esp_err_to_name(esp_err_t e) {{ (void)e; return "err"; }}
 typedef enum {{ FIELD_OK, FIELD_MISSING, FIELD_TOO_LONG }} field_result_t;
 
 typedef struct {{
+    char url[512];
+    char from_sha256[65];
+    char patch_sha256[65];
+    size_t size;
+}} ff_ota_delta_t;
+
+typedef struct {{
     char cmd_id[64];
     char url[512];
     char sha256[65];
@@ -364,6 +372,7 @@ typedef struct {{
     char type[32];
     bool apply_now;
     uint32_t confirm_timeout_s;
+    const ff_ota_delta_t *delta;
 }} ff_ota_cmd_t;
 
 typedef struct {{
@@ -494,7 +503,8 @@ bool c_validate_up(const char *channel, const char *raw, size_t len) {{
 
 int c_run_dn_stage(const char *raw, size_t len, char *cmd_id_out, size_t id_cap,
                    char *type_out, size_t type_cap, bool *apply_now_out,
-                   uint32_t *timeout_out, char *detail_out, size_t detail_cap) {{
+                   uint32_t *timeout_out, bool *has_delta_out, char *detail_out,
+                   size_t detail_cap) {{
     ff_mqtt_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     memset(&g_last_cmd, 0, sizeof(g_last_cmd));
@@ -506,6 +516,7 @@ int c_run_dn_stage(const char *raw, size_t len, char *cmd_id_out, size_t id_cap,
     on_command(&ctx, topic, (int)strlen(topic), raw, (int)len);
 
     snprintf(detail_out, detail_cap, "%s", g_last_status_detail);
+    *has_delta_out = false;
     if (!g_ota_started) {{
         return g_status_count > 0 ? -1 : 0;
     }}
@@ -513,6 +524,7 @@ int c_run_dn_stage(const char *raw, size_t len, char *cmd_id_out, size_t id_cap,
     snprintf(type_out, type_cap, "%s", g_last_cmd.type);
     *apply_now_out = g_last_cmd.apply_now;
     *timeout_out = g_last_cmd.confirm_timeout_s;
+    *has_delta_out = g_last_cmd.delta != NULL;
     return 1;
 }}
 """
@@ -549,6 +561,7 @@ int c_run_dn_stage(const char *raw, size_t len, char *cmd_id_out, size_t id_cap,
         ctypes.c_size_t,
         ctypes.POINTER(ctypes.c_bool),
         ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_bool),
         ctypes.c_char_p,
         ctypes.c_size_t,
     ]
@@ -734,6 +747,7 @@ async def test_wire_vectors_round_trip_across_ingestor_simulator_and_c(
         c_type = ctypes.create_string_buffer(32)
         c_apply_now = ctypes.c_bool(False)
         c_timeout = ctypes.c_uint32(0)
+        c_has_delta = ctypes.c_bool(False)
         c_detail = ctypes.create_string_buffer(128)
         rc = lib.c_run_dn_stage(
             raw,
@@ -744,6 +758,7 @@ async def test_wire_vectors_round_trip_across_ingestor_simulator_and_c(
             32,
             ctypes.byref(c_apply_now),
             ctypes.byref(c_timeout),
+            ctypes.byref(c_has_delta),
             c_detail,
             128,
         )
@@ -775,6 +790,10 @@ async def test_wire_vectors_round_trip_across_ingestor_simulator_and_c(
             assert c_type.value.decode("utf-8") == expected_type
             assert c_apply_now.value is (payload_obj.get("apply") != "on_command")
             assert 30 <= c_timeout.value <= 3600
+            if vec_id == "dn-stage-valid-delta-ffdelta-v1":
+                assert c_has_delta.value is True
+            elif vec_id == "dn-stage-valid-malformed-delta-ignored":
+                assert c_has_delta.value is False
             assert statuses and statuses[0]["state"] == STATE_STAGING, (
                 f"Simulator rejected valid dn/stage {vec_id}: {statuses}"
             )

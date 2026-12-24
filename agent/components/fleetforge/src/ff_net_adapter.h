@@ -22,9 +22,12 @@ extern "C" {
  * ESP_ERR_NOT_SUPPORTED means this build was not compiled with that adapter. */
 esp_err_t ff_net_wifi_start(const ff_cfg_t *cfg);
 esp_err_t ff_net_openeth_start(const ff_cfg_t *cfg);
+esp_err_t ff_net_thread_start(const ff_cfg_t *cfg);
 
-/* RSSI in dBm from the associated AP, or false when there is no radio / no association. */
+/* RSSI in dBm from the associated AP or Thread parent, or false when unavailable. */
 bool ff_net_wifi_rssi(int *out_dbm);
+bool ff_net_thread_rssi(int *out_dbm);
+esp_err_t ff_net_thread_set_offline_mode(bool offline);
 
 /* The SSID of the known network that gave this board its address, or NULL while none has. */
 const char *ff_net_wifi_ssid(void);
@@ -60,6 +63,7 @@ esp_err_t ff_net_softap_handle_json(const char *body, size_t len);
 
 /* Called by an adapter's IP_EVENT handler. Unblocks ff_net_bring_up(). */
 void ff_net_report_got_ip(esp_netif_t *netif);
+void ff_net_report_got_ip6(esp_netif_t *netif);
 
 #ifdef __cplusplus
 }

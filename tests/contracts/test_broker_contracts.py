@@ -22,20 +22,29 @@ from fleetforge.broker import (
     CommandPublisher,
     CommandPublishError,
     NullCommandPublisher,
+    NullProvisioner,
     cfg_payload,
     cfg_topic,
     command_topic,
     stage_payload,
 )
 from fleetforge.broker.dynsec import (
+    ADD_CLIENT_ROLE,
+    ADD_ROLE_ACL,
     CREATE_CLIENT,
+    CREATE_ROLE,
     DELETE_CLIENT,
+    DELETE_ROLE,
     DYNSEC_CONTROL_TOPIC,
     ENABLE_CLIENT,
+    GET_CLIENT,
+    REMOVE_ROLE_ACL,
     SET_CLIENT_PASSWORD,
     DynsecProvisioner,
     DynsecSession,
     MqttDynsecSession,
+    child_relay_acls,
+    gateway_relay_role,
     retained_up_topics,
 )
 from fleetforge.broker.publisher import CFG_RETAIN, QOS, RETAIN, MqttCommandPublisher
@@ -193,8 +202,8 @@ class _FakeRawMessage:
 class _ScriptedMqttDynsecControl:
     """In-memory `aiomqtt.Client` stand-in driving the real `MqttDynsecSession`."""
 
-    def __init__(self, errors: list[str | None]) -> None:
-        self._errors = list(errors)
+    def __init__(self, responses: list[tuple[str | None, dict[str, Any] | None]]) -> None:
+        self._responses = list(responses)
         self.commands: list[dict[str, Any]] = []
         self._replies: list[_FakeRawMessage] = []
 
@@ -203,13 +212,15 @@ class _ScriptedMqttDynsecControl:
         assert qos == 1
         cmd = json.loads(payload)["commands"][0]
         self.commands.append(cmd)
-        err = self._errors.pop(0)
+        err, data = self._responses.pop(0)
         entry: dict[str, Any] = {
             "command": cmd["command"],
             "correlationData": cmd["correlationData"],
         }
         if err is not None:
             entry["error"] = err
+        if data is not None:
+            entry["data"] = data
         self._replies.append(_FakeRawMessage(json.dumps({"responses": [entry]}).encode("utf-8")))
 
     async def messages_iter(self) -> AsyncIterator[_FakeRawMessage]:
@@ -228,16 +239,21 @@ class _DynsecHarness:
 def _make_dynsec_harness(
     kind: str,
     monkeypatch: pytest.MonkeyPatch,
-    command_errors: list[tuple[str, str | None]],
+    command_errors: list[tuple[str, str | None] | tuple[str, str | None, dict[str, Any] | None]],
     *,
     clear_fail_with: Exception | None = None,
 ) -> _DynsecHarness:
+    normalized: list[tuple[str, str | None, dict[str, Any] | None]] = [
+        (row[0], row[1], row[2] if len(row) == 3 else None) for row in command_errors
+    ]
     if kind == "fake":
         replies: list[bytes | Exception] = []
-        for cmd_name, err in command_errors:
+        for cmd_name, err, data in normalized:
             entry: dict[str, Any] = {"command": cmd_name, "correlationData": "placeholder"}
             if err is not None:
                 entry["error"] = err
+            if data is not None:
+                entry["data"] = data
             replies.append(json.dumps({"responses": [entry]}).encode("utf-8"))
         fake = FakeDynsecSession(replies, clear_fail_with=clear_fail_with)
         return _DynsecHarness(
@@ -248,7 +264,7 @@ def _make_dynsec_harness(
         )
 
     if kind == "mqtt":
-        control = _ScriptedMqttDynsecControl([err for _, err in command_errors])
+        control = _ScriptedMqttDynsecControl([(err, data) for _, err, data in normalized])
         cleared_calls: list[tuple[str, str]] = []
         cleared_topics: list[tuple[str, bytes, int, bool]] = []
 
@@ -408,3 +424,125 @@ def test_dynsec_provisioner_has_no_isinstance_branch_on_mqtt_session() -> None:
             pytest.fail(
                 f"dynsec.py branches on MqttDynsecSession via isinstance at line {node.lineno}"
             )
+
+
+@pytest.mark.parametrize("kind", ["fake", "mqtt"])
+async def test_dynsec_grant_gateway_child_creates_narrow_acls_and_is_idempotent(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """V3-1: per-child gateway ACLs are narrow (no `+`, no `dn/#` publish) and idempotent."""
+    acls = child_relay_acls(DEVICE_B)
+    assert len(acls) == 3
+    assert all("+" not in topic for _, topic in acls)
+    assert not any(t == "publishClientSend" and "/dn/" in topic for t, topic in acls)
+
+    fresh = _make_dynsec_harness(
+        kind,
+        monkeypatch,
+        [
+            (CREATE_ROLE, None),
+            (ADD_ROLE_ACL, None),
+            (ADD_ROLE_ACL, None),
+            (ADD_ROLE_ACL, None),
+            (
+                GET_CLIENT,
+                None,
+                {"client": {"username": DEVICE_A, "roles": [{"rolename": DEVICE_ROLE}]}},
+            ),
+            (ADD_CLIENT_ROLE, None),
+        ],
+    )
+    prov = DynsecProvisioner(fresh.session_factory, role=DEVICE_ROLE, timeout_s=5.0)
+    assert await prov.grant_gateway_child(DEVICE_A, DEVICE_B) is True
+    assert [c["command"] for c in fresh.commands] == [
+        CREATE_ROLE,
+        ADD_ROLE_ACL,
+        ADD_ROLE_ACL,
+        ADD_ROLE_ACL,
+        GET_CLIENT,
+        ADD_CLIENT_ROLE,
+    ]
+    assert fresh.commands[0]["rolename"] == gateway_relay_role(DEVICE_A)
+    assert [(c["acltype"], c["topic"]) for c in fresh.commands[1:4]] == list(acls)
+
+    # Second call sees role already attached via `getClient` and skips `addClientRole`
+    # (Mosquitto 2.0.22 returns generic "Internal error" on duplicate `addClientRole`).
+    existing = _make_dynsec_harness(
+        kind,
+        monkeypatch,
+        [
+            (CREATE_ROLE, "Role already exists"),
+            (ADD_ROLE_ACL, "ACL with this topic already exists"),
+            (ADD_ROLE_ACL, "ACL with this topic already exists"),
+            (ADD_ROLE_ACL, "ACL with this topic already exists"),
+            (
+                GET_CLIENT,
+                None,
+                {
+                    "client": {
+                        "username": DEVICE_A,
+                        "roles": [
+                            {"rolename": DEVICE_ROLE},
+                            {"rolename": gateway_relay_role(DEVICE_A)},
+                        ],
+                    }
+                },
+            ),
+        ],
+    )
+    prov2 = DynsecProvisioner(existing.session_factory, role=DEVICE_ROLE, timeout_s=5.0)
+    assert await prov2.grant_gateway_child(DEVICE_A, DEVICE_B) is True
+    assert [c["command"] for c in existing.commands] == [
+        CREATE_ROLE,
+        ADD_ROLE_ACL,
+        ADD_ROLE_ACL,
+        ADD_ROLE_ACL,
+        GET_CLIENT,
+    ]
+
+
+@pytest.mark.parametrize("kind", ["fake", "mqtt"])
+async def test_dynsec_revoke_gateway_child_and_invalid_id_rejection(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _make_dynsec_harness(
+        kind,
+        monkeypatch,
+        [
+            (REMOVE_ROLE_ACL, None),
+            (REMOVE_ROLE_ACL, "ACL not found"),
+            (REMOVE_ROLE_ACL, "Role not found"),
+        ],
+    )
+    prov = DynsecProvisioner(harness.session_factory, role=DEVICE_ROLE, timeout_s=5.0)
+    assert await prov.revoke_gateway_child(DEVICE_A, DEVICE_B) is True
+    assert [c["command"] for c in harness.commands] == [
+        REMOVE_ROLE_ACL,
+        REMOVE_ROLE_ACL,
+        REMOVE_ROLE_ACL,
+    ]
+
+    with pytest.raises(BrokerProvisioningError):
+        await prov.grant_gateway_child(DEVICE_A, DEVICE_A)
+    with pytest.raises(BrokerProvisioningError):
+        await prov.grant_gateway_child("not-hex", DEVICE_B)
+    with pytest.raises(BrokerProvisioningError):
+        await prov.revoke_gateway_child("not-hex", DEVICE_B)
+
+    null_prov = NullProvisioner()
+    assert await null_prov.grant_gateway_child(DEVICE_A, DEVICE_B) is False
+    assert await null_prov.revoke_gateway_child(DEVICE_A, DEVICE_B) is False
+    assert await null_prov.delete_gateway_role(DEVICE_A) is False
+
+    del_harness = _make_dynsec_harness(
+        kind,
+        monkeypatch,
+        [(DELETE_ROLE, None), (DELETE_ROLE, "Role not found")],
+    )
+    del_prov = DynsecProvisioner(del_harness.session_factory, role=DEVICE_ROLE, timeout_s=5.0)
+    assert await del_prov.delete_gateway_role(DEVICE_A) is True
+    assert await del_prov.delete_gateway_role(DEVICE_A) is True
+    assert [c["command"] for c in del_harness.commands] == [DELETE_ROLE, DELETE_ROLE]
+    assert del_harness.commands[0]["rolename"] == gateway_relay_role(DEVICE_A)
+    with pytest.raises(BrokerProvisioningError):
+        await del_prov.delete_gateway_role("not-hex")

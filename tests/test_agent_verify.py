@@ -52,6 +52,7 @@ def test_the_boot_partition_is_set_only_by_the_undo() -> None:
     assert c_call_sites_in_family("ff_ota", "esp_ota_set_boot_partition") == [
         "ff_ota_dock_stage",
         "restore_boot_partition",
+        "try_delta_ota",
     ]
 
 
@@ -2117,3 +2118,471 @@ def test_secure_boot_v2_profiles_manifest_verify_and_sign_tool(tmp_path: Path) -
         )
         == 0
     )
+
+
+def test_delta_ota_verifies_before_boot_switch_and_falls_back_cleanly(tmp_path: Path) -> None:
+    """V3-1 (closing D-21): `try_delta_ota` verifies SHA-256 + ECDSA before boot switch & falls back."""
+    import hashlib
+
+    from fleetforge.delta_ota import create_delta_patch
+
+    delta_body = _function_body(_code(read_c_family("ff_ota")), "try_delta_ota")
+    # Pin ordering: read-back SHA-256 -> ECDSA signature -> esp_ota_end -> esp_ota_set_boot_partition.
+    assert (
+        delta_body.index("partition_digest(target,")
+        < delta_body.index("verify_artifact_signature(digest_raw,")
+        < delta_body.index("esp_ota_end(ota_handle)")
+        < delta_body.index("esp_ota_set_boot_partition(target)")
+    )
+
+    gcc = shutil.which("gcc")
+    assert gcc is not None, "gcc is required for host C delta OTA tests"
+
+    delta_src = COMPONENT_SRC / "ff_delta.c"
+    _, fn_hex_enc = find_c_function("hex_encode")
+    fn_hex_dec = extract_c_function(
+        (COMPONENT_SRC / "ff_ota_delta.c").read_text(encoding="utf-8"), "hex_decode_sha256"
+    )
+    fn_try_delta = extract_c_function(
+        (COMPONENT_SRC / "ff_ota_delta.c").read_text(encoding="utf-8"), "try_delta_ota"
+    )
+
+    harness_c = f"""
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ff_delta.h"
+
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define OTA_RESOLVED_URL_MAX 256
+#define OTA_READBACK_CHUNK 256
+#define OTA_HTTP_TIMEOUT_MS 1000
+#define OTA_STALL_MS 60000
+#define OTA_HTTP_RX_BUFFER 256
+#define OTA_HTTP_TX_BUFFER 256
+#define OTA_MAX_RETRIES 2
+#define OTA_RETRY_BASE_MS 1
+#define OTA_WITH_SEQUENTIAL_WRITES 0
+#define HTTP_METHOD_GET 0
+#define FF_STATUS_DOWNLOADING 2
+#define FF_STATUS_VERIFYING 3
+#define FF_STATUS_PCT_NONE -1
+#define WHY_REJECTED "rejected"
+#define pdMS_TO_TICKS(ms) (ms)
+#define TAG "ff-delta-test"
+#define ESP_LOGI(tag, fmt, ...) ((void)(tag))
+#define ESP_LOGW(tag, fmt, ...) ((void)(tag))
+#define ESP_LOGE(tag, fmt, ...) ((void)(tag))
+static const char *esp_err_to_name(esp_err_t e) {{ (void)e; return "err"; }}
+
+typedef enum {{
+    FF_DELTA_STAGE_OK = 0,
+    FF_DELTA_STAGE_FALLBACK = 1,
+    FF_DELTA_STAGE_CANCELLED = 2,
+}} ff_ota_delta_rc_t;
+
+typedef struct {{
+    char url[256];
+    char from_sha256[65];
+    char patch_sha256[65];
+    size_t size;
+}} ff_ota_delta_t;
+
+typedef struct {{
+    char cmd_id[64];
+    char url[256];
+    char sha256[65];
+    char sig[160];
+    size_t size;
+    char version[32];
+    char type[32];
+    bool apply_now;
+    uint32_t confirm_timeout_s;
+    const ff_ota_delta_t *delta;
+}} ff_ota_cmd_t;
+
+typedef struct {{ uint32_t address; uint32_t size; char label[17]; }} esp_partition_t;
+typedef uint32_t esp_ota_handle_t;
+typedef struct {{
+    const char *url; int method; const char *cert_pem; const char *client_cert_pem;
+    const char *client_key_pem; void *crt_bundle_attach; int timeout_ms;
+    bool keep_alive_enable; int buffer_size; int buffer_size_tx;
+}} esp_http_client_config_t;
+typedef struct {{ size_t pos; int status; }} mock_http_t;
+typedef mock_http_t *esp_http_client_handle_t;
+
+static esp_partition_t g_running = {{ 0x20000, 65536, "ota_0" }};
+static esp_partition_t g_target = {{ 0x200000, 65536, "ota_1" }};
+static uint8_t g_base_slot[65536];
+static size_t g_base_len = 0;
+static uint8_t g_target_slot[65536];
+static size_t g_target_written = 0;
+static uint8_t g_patch_buf[65536];
+static size_t g_patch_len = 0;
+static int g_inject_drop_at = -1;
+static bool g_dropped_once = false;
+static bool g_cancel_now = false;
+static bool g_sig_ok = true;
+static uint8_t g_base_sha[32];
+static uint8_t g_target_sha[32];
+static uint8_t g_patch_sha[32];
+static int g_ota_begin_calls = 0;
+static int g_ota_end_calls = 0;
+static int g_ota_abort_calls = 0;
+static int g_set_boot_calls = 0;
+static int g_seq_tick = 0;
+static int g_verify_tick = 0;
+static int g_end_tick = 0;
+static int g_boot_tick = 0;
+static mock_http_t g_http;
+
+static void *esp_crt_bundle_attach = NULL;
+static bool ff_ota_supports_delta(void) {{ return true; }}
+static const esp_partition_t *esp_ota_get_running_partition(void) {{ return &g_running; }}
+static bool running_image_length(const esp_partition_t *p, size_t *out) {{
+    (void)p; *out = g_base_len; return g_base_len > 0;
+}}
+static const char *ff_cfg_ca_pem(void) {{ return NULL; }}
+static const char *ff_cfg_api_base(void) {{ return NULL; }}
+static bool ff_cfg_same_origin(const char *a, const char *b) {{ (void)a; (void)b; return false; }}
+static bool ff_store_load_mtls(const char **c, const char **k) {{ *c = NULL; *k = NULL; return false; }}
+static bool cancel_requested(void) {{ return g_cancel_now; }}
+static int64_t esp_timer_get_time(void) {{ return 1000000LL; }}
+static void vTaskDelay(uint32_t t) {{ (void)t; }}
+static void ff_mqtt_publish_status(const char *id, int st, int pct, const char *d) {{
+    (void)id; (void)st; (void)pct; (void)d;
+}}
+static esp_err_t resolve_artifact_url(const char *u, char *out) {{
+    snprintf(out, OTA_RESOLVED_URL_MAX, "%s", u); return ESP_OK;
+}}
+static esp_err_t esp_partition_read(const esp_partition_t *p, size_t off, void *dst, size_t len) {{
+    if (p != &g_running || off + len > g_base_len) return ESP_FAIL;
+    memcpy(dst, g_base_slot + off, len);
+    return ESP_OK;
+}}
+static esp_err_t esp_ota_begin(const esp_partition_t *p, size_t l, esp_ota_handle_t *h) {{
+    (void)p; (void)l; g_ota_begin_calls++; g_target_written = 0; *h = 1; return ESP_OK;
+}}
+static esp_err_t esp_ota_write(esp_ota_handle_t h, const void *d, size_t l) {{
+    (void)h;
+    if (g_target_written + l > sizeof(g_target_slot)) return ESP_FAIL;
+    memcpy(g_target_slot + g_target_written, d, l);
+    g_target_written += l;
+    return ESP_OK;
+}}
+static esp_err_t esp_ota_abort(esp_ota_handle_t h) {{ (void)h; g_ota_abort_calls++; return ESP_OK; }}
+static esp_err_t esp_ota_end(esp_ota_handle_t h) {{
+    (void)h; g_ota_end_calls++; g_end_tick = ++g_seq_tick; return ESP_OK;
+}}
+static esp_err_t esp_ota_set_boot_partition(const esp_partition_t *p) {{
+    (void)p; g_set_boot_calls++; g_boot_tick = ++g_seq_tick; return ESP_OK;
+}}
+static bool restore_boot_partition(const char *w) {{ (void)w; return true; }}
+static esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *c) {{
+    (void)c; g_http.pos = 0; g_http.status = 200; return &g_http;
+}}
+static esp_err_t esp_http_client_set_header(esp_http_client_handle_t c, const char *k, const char *v) {{
+    if (strcmp(k, "Range") == 0 && strncmp(v, "bytes=", 6) == 0) {{
+        c->pos = (size_t)strtoul(v + 6, NULL, 10);
+        c->status = 206;
+    }}
+    return ESP_OK;
+}}
+static esp_err_t esp_http_client_open(esp_http_client_handle_t c, int l) {{ (void)c; (void)l; return ESP_OK; }}
+static int64_t esp_http_client_fetch_headers(esp_http_client_handle_t c) {{ return (int64_t)(g_patch_len - c->pos); }}
+static int esp_http_client_get_status_code(esp_http_client_handle_t c) {{ return c->status; }}
+static esp_err_t esp_http_client_close(esp_http_client_handle_t c) {{ (void)c; return ESP_OK; }}
+static esp_err_t esp_http_client_cleanup(esp_http_client_handle_t c) {{ (void)c; return ESP_OK; }}
+static bool esp_http_client_is_complete_data_received(esp_http_client_handle_t c) {{ return c->pos >= g_patch_len; }}
+static int esp_http_client_read(esp_http_client_handle_t c, char *b, int len) {{
+    if (g_inject_drop_at >= 0 && !g_dropped_once && (int)c->pos >= g_inject_drop_at) {{
+        g_dropped_once = true;
+        return -1;
+    }}
+    size_t rem = g_patch_len - c->pos;
+    if (rem == 0) return 0;
+    size_t n = rem < (size_t)len ? rem : (size_t)len;
+    if (n > 37) n = 37;
+    memcpy(b, g_patch_buf + c->pos, n);
+    c->pos += n;
+    return (int)n;
+}}
+
+typedef struct {{ int dummy; }} mbedtls_sha256_context;
+static void mbedtls_sha256_init(mbedtls_sha256_context *c) {{ c->dummy = 0; }}
+static int mbedtls_sha256_starts(mbedtls_sha256_context *c, int i) {{ (void)c; (void)i; return 0; }}
+static int mbedtls_sha256_update(mbedtls_sha256_context *c, const uint8_t *d, size_t l) {{ (void)c; (void)d; (void)l; return 0; }}
+static int mbedtls_sha256_finish(mbedtls_sha256_context *c, uint8_t out[32]) {{
+    (void)c; memcpy(out, g_patch_sha, 32); return 0;
+}}
+static void mbedtls_sha256_free(mbedtls_sha256_context *c) {{ (void)c; }}
+
+{fn_hex_enc}
+{fn_hex_dec}
+
+static esp_err_t partition_digest(const esp_partition_t *p, size_t l, char out[65], uint8_t raw[32]) {{
+    (void)l;
+    const uint8_t *src = (p == &g_running) ? g_base_sha : g_target_sha;
+    memcpy(raw, src, 32);
+    hex_encode(raw, 32, out);
+    return ESP_OK;
+}}
+static bool verify_artifact_signature(const uint8_t d[32], const char *s, const char **out) {{
+    (void)d; (void)s;
+    g_verify_tick = ++g_seq_tick;
+    if (!g_sig_ok) {{ *out = "signature invalid"; return false; }}
+    return true;
+}}
+
+typedef struct {{
+    const esp_partition_t *running;
+    esp_ota_handle_t ota_handle;
+    size_t expected_offset;
+}} delta_io_ctx_t;
+static int delta_read_base(size_t off, uint8_t *dst, size_t len, void *ctx) {{
+    delta_io_ctx_t *io = (delta_io_ctx_t *)ctx;
+    return esp_partition_read(io->running, off, dst, len) == ESP_OK ? 0 : -1;
+}}
+static int delta_write_out(size_t off, const uint8_t *src, size_t len, void *ctx) {{
+    delta_io_ctx_t *io = (delta_io_ctx_t *)ctx;
+    if (off != io->expected_offset) return -1;
+    if (esp_ota_write(io->ota_handle, src, len) != ESP_OK) return -1;
+    io->expected_offset += len;
+    return 0;
+}}
+
+{fn_try_delta}
+
+int run_delta_case(const uint8_t *base, size_t base_len, const uint8_t base_sha[32],
+                   const uint8_t *patch, size_t patch_len, const uint8_t patch_sha[32],
+                   const uint8_t target_sha[32], size_t target_len,
+                   const char *cmd_from_hex, const char *cmd_patch_hex, const char *cmd_to_hex,
+                   bool sig_ok, bool cancel_now, int drop_at,
+                   uint8_t *out_copy, size_t *out_len,
+                   int *begin_c, int *end_c, int *abort_c, int *boot_c, int *order_ok) {{
+    memcpy(g_base_slot, base, base_len);
+    g_base_len = base_len;
+    memcpy(g_patch_buf, patch, patch_len);
+    g_patch_len = patch_len;
+    memcpy(g_base_sha, base_sha, 32);
+    memcpy(g_patch_sha, patch_sha, 32);
+    memcpy(g_target_sha, target_sha, 32);
+    g_sig_ok = sig_ok;
+    g_cancel_now = cancel_now;
+    g_inject_drop_at = drop_at;
+    g_dropped_once = false;
+    g_ota_begin_calls = g_ota_end_calls = g_ota_abort_calls = g_set_boot_calls = 0;
+    g_seq_tick = g_verify_tick = g_end_tick = g_boot_tick = 0;
+    g_target_written = 0;
+
+    ff_ota_delta_t d = {{0}};
+    snprintf(d.url, sizeof(d.url), "https://relay.test/v1/artifact/%s/bin", cmd_patch_hex);
+    snprintf(d.from_sha256, sizeof(d.from_sha256), "%s", cmd_from_hex);
+    snprintf(d.patch_sha256, sizeof(d.patch_sha256), "%s", cmd_patch_hex);
+    d.size = patch_len;
+
+    ff_ota_cmd_t cmd = {{0}};
+    snprintf(cmd.cmd_id, sizeof(cmd.cmd_id), "delta-cmd-1");
+    snprintf(cmd.url, sizeof(cmd.url), "https://relay.test/v1/artifact/%s/bin", cmd_to_hex);
+    snprintf(cmd.sha256, sizeof(cmd.sha256), "%s", cmd_to_hex);
+    snprintf(cmd.sig, sizeof(cmd.sig), "ecdsa-p256-sha256:AAAA");
+    cmd.size = target_len;
+    cmd.delta = &d;
+
+    int rc = (int)try_delta_ota(&cmd, &g_target);
+    if (out_copy != NULL && g_target_written > 0) {{
+        memcpy(out_copy, g_target_slot, g_target_written);
+    }}
+    *out_len = g_target_written;
+    *begin_c = g_ota_begin_calls;
+    *end_c = g_ota_end_calls;
+    *abort_c = g_ota_abort_calls;
+    *boot_c = g_set_boot_calls;
+    *order_ok = (g_verify_tick > 0 && g_verify_tick < g_end_tick && g_end_tick < g_boot_tick) ? 1 : 0;
+    return rc;
+}}
+"""
+    so_path = tmp_path / "libff_try_delta.so"
+    harness_path = tmp_path / "try_delta_harness.c"
+    harness_path.write_text(harness_c, encoding="utf-8")
+    proc = subprocess.run(  # noqa: S603
+        [
+            gcc,
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unused-function",
+            "-shared",
+            "-fPIC",
+            f"-I{COMPONENT_SRC}",
+            str(harness_path),
+            str(delta_src),
+            "-o",
+            str(so_path),
+        ],
+        capture_output=True,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    lib = ctypes.CDLL(str(so_path))
+    lib.run_delta_case.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_bool,
+        ctypes.c_bool,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.run_delta_case.restype = ctypes.c_int
+
+    base = b"ESP32-SHARED-SECTION-" * 200 + b"VER=1.0.0" + b"TAIL-DATA-" * 150
+    target = b"ESP32-SHARED-SECTION-" * 200 + b"VER=1.1.0" + b"TAIL-DATA-" * 150
+    patch = create_delta_patch(base, target)
+    base_sha = hashlib.sha256(base).digest()
+    target_sha = hashlib.sha256(target).digest()
+    patch_sha = hashlib.sha256(patch).digest()
+
+    out_buf = ctypes.create_string_buffer(len(target) + 64)
+    out_len = ctypes.c_size_t(0)
+    begin_c, end_c, abort_c, boot_c, order_ok = (
+        ctypes.c_int(0),
+        ctypes.c_int(0),
+        ctypes.c_int(0),
+        ctypes.c_int(0),
+        ctypes.c_int(0),
+    )
+
+    # 1. Happy path with mid-stream Range 206 resume: exact reconstruction & strict verify->end->boot order.
+    rc = lib.run_delta_case(
+        base,
+        len(base),
+        base_sha,
+        patch,
+        len(patch),
+        patch_sha,
+        target_sha,
+        len(target),
+        base_sha.hex().encode(),
+        patch_sha.hex().encode(),
+        target_sha.hex().encode(),
+        True,
+        False,
+        len(patch) // 2,
+        out_buf,
+        ctypes.byref(out_len),
+        ctypes.byref(begin_c),
+        ctypes.byref(end_c),
+        ctypes.byref(abort_c),
+        ctypes.byref(boot_c),
+        ctypes.byref(order_ok),
+    )
+    assert rc == 0
+    assert out_buf.raw[: out_len.value] == target
+    assert (begin_c.value, end_c.value, abort_c.value, boot_c.value, order_ok.value) == (
+        1,
+        1,
+        0,
+        1,
+        1,
+    )
+
+    # 2. Running slot digest disagrees with delta.from_sha256 -> immediate FALLBACK, zero slot touches.
+    rc = lib.run_delta_case(
+        base,
+        len(base),
+        base_sha,
+        patch,
+        len(patch),
+        patch_sha,
+        target_sha,
+        len(target),
+        b"0" * 64,
+        patch_sha.hex().encode(),
+        target_sha.hex().encode(),
+        True,
+        False,
+        -1,
+        out_buf,
+        ctypes.byref(out_len),
+        ctypes.byref(begin_c),
+        ctypes.byref(end_c),
+        ctypes.byref(abort_c),
+        ctypes.byref(boot_c),
+        ctypes.byref(order_ok),
+    )
+    assert rc == 1
+    assert (begin_c.value, boot_c.value) == (0, 0)
+
+    # 3. Bad ECDSA signature on reconstructed slot -> abort OTA, zero boot switch, FALLBACK to full URL.
+    rc = lib.run_delta_case(
+        base,
+        len(base),
+        base_sha,
+        patch,
+        len(patch),
+        patch_sha,
+        target_sha,
+        len(target),
+        base_sha.hex().encode(),
+        patch_sha.hex().encode(),
+        target_sha.hex().encode(),
+        False,
+        False,
+        -1,
+        out_buf,
+        ctypes.byref(out_len),
+        ctypes.byref(begin_c),
+        ctypes.byref(end_c),
+        ctypes.byref(abort_c),
+        ctypes.byref(boot_c),
+        ctypes.byref(order_ok),
+    )
+    assert rc == 1
+    assert (begin_c.value, end_c.value, abort_c.value, boot_c.value) == (1, 0, 1, 0)
+
+    # 4. Cancelled mid-flight -> FF_DELTA_STAGE_CANCELLED (2), zero boot switch.
+    rc = lib.run_delta_case(
+        base,
+        len(base),
+        base_sha,
+        patch,
+        len(patch),
+        patch_sha,
+        target_sha,
+        len(target),
+        base_sha.hex().encode(),
+        patch_sha.hex().encode(),
+        target_sha.hex().encode(),
+        True,
+        True,
+        -1,
+        out_buf,
+        ctypes.byref(out_len),
+        ctypes.byref(begin_c),
+        ctypes.byref(end_c),
+        ctypes.byref(abort_c),
+        ctypes.byref(boot_c),
+        ctypes.byref(order_ok),
+    )
+    assert rc == 2
+    assert boot_c.value == 0

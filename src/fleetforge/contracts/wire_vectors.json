@@ -345,6 +345,58 @@
       }
     },
     {
+      "id": "dn-stage-valid-delta-ffdelta-v1",
+      "channel": "dn/stage",
+      "valid": true,
+      "payload": {
+        "id": "cmd-stage-102",
+        "type": "stage",
+        "apply": "auto",
+        "confirm_timeout_s": 180,
+        "artifact": {
+          "url": "https://cdn.example.invalid/v1/artifact/bin",
+          "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "size": 262144,
+          "version": "1.6.0",
+          "type": "app",
+          "sig": "ecdsa-p256-sha256:MEQCIBERERERERERERERERERERERERERERERERERERERERERAiAiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIg==",
+          "delta": {
+            "format": "ffdelta-v1",
+            "url": "https://cdn.example.invalid/v1/artifact/delta/bin",
+            "from_sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            "patch_sha256": "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
+            "size": 4096
+          }
+        }
+      }
+    },
+    {
+      "id": "dn-stage-valid-malformed-delta-ignored",
+      "channel": "dn/stage",
+      "valid": true,
+      "payload": {
+        "id": "cmd-stage-103",
+        "type": "stage",
+        "apply": "auto",
+        "confirm_timeout_s": 180,
+        "artifact": {
+          "url": "https://cdn.example.invalid/v1/artifact/bin",
+          "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "size": 262144,
+          "version": "1.6.0",
+          "type": "app",
+          "sig": "ecdsa-p256-sha256:MEQCIBERERERERERERERERERERERERERERERERERERERERERAiAiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIg==",
+          "delta": {
+            "format": "unknown-v99",
+            "url": "https://cdn.example.invalid/v1/artifact/delta/bin",
+            "from_sha256": "BAD",
+            "patch_sha256": "BAD",
+            "size": 0
+          }
+        }
+      }
+    },
+    {
       "id": "dn-stage-invalid-uppercase-sha256",
       "channel": "dn/stage",
       "valid": false,

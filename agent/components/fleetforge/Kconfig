@@ -28,12 +28,27 @@ menu "FleetForge OTA Agent"
         help
             Optional PEM override for slot 1 of the OTA verification key ring.
 
+    config FF_OTA_DELTA_ENABLED
+        bool "Enable streaming on-device ffdelta-v1 binary delta OTA"
+        default y
+        help
+            Announce the "delta" capability on up/announce and apply optional
+            artifact.delta (ffdelta-v1) patches into the inactive OTA slot with
+            automatic fallback to full artifact.url on any delta verification fault.
+
     config FF_NET_SOFTAP_ENABLED
         bool "Enable authorize-gated SoftAP fallback Wi-Fi provisioning"
         default n
         help
             Compile the fallback SoftAP HTTP provisioning adapter (ff_net_softap.c)
             for environments without Web Bluetooth Improv.
+
+    config FF_NET_THREAD_ENABLED
+        bool "Enable OpenThread 802.15.4 IPv6 mesh adapter (ESP32-C6 / ESP32-H2)"
+        default n
+        help
+            Compile the OpenThread IPv6 mesh link adapter (ff_net_thread.c) behind
+            ff_net_adapter.h for link=thread deployments over Border Routers.
 
     config FF_MTLS_ENABLED
         bool "Enable optional per-device X.509 mTLS (CSR enroll + MQTT/OTA client cert)"

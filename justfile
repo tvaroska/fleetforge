@@ -305,11 +305,11 @@ sim-fleet count='3' *args='':
 # `scripts/` is also linted: capacity_snapshot.py is piped to prod over ssh and must
 # run with Python 3.11+ stdlib only, no project dependencies.
 lint:
-    uv run --no-sync ruff check --no-cache src/ tests/ alembic/ agent/tools/ scripts/ linux_agent/ examples/agent_ui/
-    uv run --no-sync ruff format --check src/ tests/ alembic/ agent/tools/ scripts/ linux_agent/ examples/agent_ui/
+    uv run --no-sync ruff check --no-cache src/ tests/ alembic/ agent/tools/ scripts/ linux_agent/ edge_relay/ examples/agent_ui/
+    uv run --no-sync ruff format --check src/ tests/ alembic/ agent/tools/ scripts/ linux_agent/ edge_relay/ examples/agent_ui/
 
 typecheck:
-    uv run --no-sync mypy --config-file pyproject.toml src/ tests/ alembic/ agent/tools/ scripts/ linux_agent/
+    uv run --no-sync mypy --config-file pyproject.toml src/ tests/ alembic/ agent/tools/ scripts/ linux_agent/ edge_relay/
     MYPYPATH=src uv run --no-sync mypy --config-file pyproject.toml --explicit-package-bases examples/agent_ui/
 
 # Unified local & CI gate (`scripts/ci_gate.sh`; fails unless PostgreSQL is reachable).
@@ -437,7 +437,7 @@ _push-images:
 #     just agent-verify esp32       # decode the built table, re-hash every part
 #     just agent-push esp32         # same build, pushed as an OCI image
 
-agent_targets := "esp32 esp32s3 esp32c3 esp32c6"
+agent_targets := "esp32 esp32s3 esp32c3 esp32c6 esp32h2"
 idf_image := "espressif/idf:v5.5.5@sha256:a9231d0697ab8f7517cc072e93b7c83e04907bfbfba80b6440d7dbbf90665cf2"
 
 # sha256 of `qemu-system-xtensa` INSIDE the pinned image (esp_develop_9.2.2_20260417).

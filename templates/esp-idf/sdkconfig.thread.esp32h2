@@ -1,0 +1,4 @@
+# ESP32-H2 Thread 802.15.4 target overlay (`V3-2`).
+# ESP32-H2 is an 802.15.4 + BLE-only RISC-V SoC (max 96 MHz, no Wi-Fi hardware).
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_96=y
+CONFIG_OPENTHREAD_LOG_LEVEL_WARN=y
